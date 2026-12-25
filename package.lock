@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "bfont"
       url: "https://github.com/six-tech/BFont.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "421d75f6035f2cc43a1ca95711b2852a0f98bc68"
-      hash: "blake3:e03b2fd46cfe3000fcc16e3ee17dabcbaaa93d05e5de1a839297f88841ad2b46"
+      version: "0.1.1"
+      ref: "refs/tags/v0.1.1"
+      commit: "0f42b3bda36c515ab821a1643f6dba9138e8e672"
+      hash: "blake3:3b891f8275db1842f71f7dd20fe0ecb221ab126528bf8599cb3eb5eb24024252"
       path: "pkg/bfont"
       deps: ["bfont_shape", "math.tex", "woff"]
     }
@@ -14,7 +14,7 @@ Lock {
       name: "bfont_shape"
       url: "https://github.com/six-tech/BFont.git"
       version: "0.1.0"
-      commit: "421d75f6035f2cc43a1ca95711b2852a0f98bc68"
+      commit: "0f42b3bda36c515ab821a1643f6dba9138e8e672"
       hash: "blake3:5ffb696a0f9ddd6f6c4e5eb7e7522a0912e9449cda8667eeaa524660b4214b8e"
       path: "pkg/bfont_shape"
     }
@@ -58,8 +58,9 @@ Lock {
       name: "woff"
       url: "https://github.com/adonm/blood-woff.git"
       version: "0.1.0"
-      commit: "a5b95cecb4bca4eb07c23c631095463c92a81317"
-      hash: "blake3:561dcee9da16b071140ca4b51ced9ac886c007e1361feb4b0bb5fea548660149"
+      ref: "refs/tags/v0.1.1"
+      commit: "8804da8ac4093503d212a10dbe6d3867795e429d"
+      hash: "blake3:cabab00f29c6bc41c5f9ea0ca47eac17cad9be2407030da7bbd9d389b5806e26"
       deps: ["brotli"]
     }
     LockedDep {
