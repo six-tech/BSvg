@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">
+  <style>@keyframes spin { from { opacity: 0; } to { opacity: 1; } } rect { animation: spin 1s linear; }</style>
+  <rect width="24" height="24" fill="#2563eb"><animate attributeName="x" from="0" to="24" dur="1s"/></rect>
+  <foreignObject width="20" height="20"><div xmlns="http://www.w3.org/1999/xhtml">hi</div></foreignObject>
+</svg>

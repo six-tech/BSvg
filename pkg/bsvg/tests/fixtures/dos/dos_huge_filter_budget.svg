@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16000" height="16000">
+  <defs><filter id="fb"><feGaussianBlur stdDeviation="20"/><feDropShadow dx="10" dy="10" stdDeviation="20"/></filter></defs>
+  <rect width="16000" height="16000" fill="#ff0000" filter="url(#fb)"/>
+</svg>

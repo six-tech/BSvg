@@ -1,0 +1,5 @@
+/// Pure-Blood retained SVG engine, CSS cascade, DoS budgets, analytic AA rasterizer, and vector IR (`bsvg`).
+namespace bsvg
+
+/// Package semantic version.
+pub const VERSION: str = "0.1.0"

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="0" y="0" width="64" height="64" fill="#64748b"/>
+  <rect x="4" y="4" width="26" height="26" fill="#f97316" style="mix-blend-mode:hard-light"/>
+  <rect x="34" y="4" width="26" height="26" fill="#10b981" style="mix-blend-mode:soft-light"/>
+  <rect x="4" y="34" width="26" height="26" fill="#f43f5e" style="mix-blend-mode:difference"/>
+  <rect x="34" y="34" width="26" height="26" fill="#60a5fa" style="mix-blend-mode:exclusion"/>
+</svg>

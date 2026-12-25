@@ -1,0 +1,7 @@
+/// BSvg — pure-Blood retained SVG DOM, CSS cascade, DoS budgets, analytic AA rasterizer, and vector IR.
+Workspace {
+    members: [
+        "pkg/bsvg"
+    ]
+    toolchain: "0.0.22"
+}

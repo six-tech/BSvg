@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="base"><stop offset="0%" stop-color="#22c55e"/><stop offset="100%" stop-color="#0ea5e9"/></linearGradient>
+    <radialGradient id="derived" href="#base" cx="40%" cy="40%" r="60%"/>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" fill="url(#derived)"/>
+</svg>

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <style>
+    rect { fill: #94a3b8; }
+    .accent { fill: #2563eb; }
+    #hero { fill: #dc2626; stroke: #111827; stroke-width: 2px; }
+  </style>
+  <rect x="4" y="4" width="16" height="56"/>
+  <rect class="accent" x="24" y="4" width="16" height="56"/>
+  <rect id="hero" class="accent" x="44" y="4" width="16" height="56"/>
+</svg>

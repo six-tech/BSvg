@@ -1,0 +1,168 @@
+/// Frozen shared contract types for `bsvg` (do not break downstream signatures).
+namespace bsvg
+
+/// Closed failure enum for SVG sniffing, parsing, DoS budget checks, rasterization, and vector export.
+@derive(std.Eq, std.Show)
+pub enum SvgError {
+    Invalid { msg: str }
+    TooLarge
+    TooMuchText
+    NoArea
+    NoPixels
+    OverBudget { pixels: u64 }
+    TooManyNodes
+    Unsupported { msg: str }
+}
+
+/// Intrinsic SVG dimensions in CSS pixels / logical points.
+@derive(Copy, std.Eq, std.Show)
+pub struct SvgSize {
+    pub width: f32
+    pub height: f32
+}
+
+/// Premultiplied RGBA8 raster output (`pixels.len() == width * height * 4`).
+@derive(std.Eq, std.Show)
+pub struct Raster {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// 2D affine transformation matrix `[a c e; b d f; 0 0 1]`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Transform2D {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+    pub e: f32
+    pub f: f32
+}
+
+/// Straight-alpha sRGB RGBA8 color value.
+@derive(Copy, std.Eq, std.Show)
+pub struct Rgba8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// SVG/CSS `fill-rule` and `clip-rule`.
+@derive(Copy, std.Eq, std.Show)
+pub enum FillRule {
+    NonZero
+    EvenOdd
+}
+
+/// SVG `stroke-linecap`.
+@derive(Copy, std.Eq, std.Show)
+pub enum LineCap {
+    Butt
+    Round
+    Square
+}
+
+/// SVG `stroke-linejoin`.
+@derive(Copy, std.Eq, std.Show)
+pub enum LineJoin {
+    Miter
+    Round
+    Bevel
+}
+
+/// SVG gradient `spreadMethod`.
+@derive(Copy, std.Eq, std.Show)
+pub enum SpreadMethod {
+    Pad
+    Reflect
+    Repeat
+}
+
+/// SVG/CSS compositing and `mix-blend-mode` modes (SourceOver + 15 CSS blend modes).
+@derive(Copy, std.Eq, std.Show)
+pub enum BlendMode {
+    SourceOver
+    Multiply
+    Screen
+    Overlay
+    Darken
+    Lighten
+    ColorDodge
+    ColorBurn
+    HardLight
+    SoftLight
+    Difference
+    Exclusion
+    Hue
+    Saturation
+    Color
+    Luminosity
+}
+
+/// One gradient color stop at normalized `offset` in `[0.0, 1.0]`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ColorStop {
+    pub offset: f32
+    pub color: Rgba8
+}
+
+/// Paint specification for standalone `VectorScene` commands.
+@derive(std.Eq, std.Show)
+pub enum VectorPaint {
+    Solid { color: Rgba8 }
+    CurrentColor { alpha: f32 }
+    LinearGradient {
+        x1: f32
+        y1: f32
+        x2: f32
+        y2: f32
+        spread: SpreadMethod
+        stops: Vec<ColorStop>
+    }
+    RadialGradient {
+        cx: f32
+        cy: f32
+        r: f32
+        fx: f32
+        fy: f32
+        fr: f32
+        spread: SpreadMethod
+        stops: Vec<ColorStop>
+    }
+}
+
+/// Stroke style properties for `VectorOp.Stroke`.
+@derive(std.Eq, std.Show)
+pub struct VectorStroke {
+    pub paint: VectorPaint
+    pub width: f32
+    pub line_cap: LineCap
+    pub line_join: LineJoin
+    pub miter_limit: f32
+    pub dash_array: Vec<f32>
+    pub dash_offset: f32
+}
+
+/// Standalone vector drawing command emitted by `to_drawing` (zero `Tinto` dependency).
+@derive(std.Eq, std.Show)
+pub enum VectorOp {
+    Save
+    Restore
+    Transform { matrix: Transform2D }
+    GlobalAlpha { alpha: f32 }
+    Composite { mode: BlendMode }
+    Clip { ops: Vec<bfont.PathOp>, rule: FillRule }
+    Fill { ops: Vec<bfont.PathOp>, paint: VectorPaint, rule: FillRule }
+    Stroke { ops: Vec<bfont.PathOp>, style: VectorStroke }
+}
+
+/// Standalone SVG vector command IR produced by `to_drawing`.
+@derive(std.Eq, std.Show)
+pub struct VectorScene {
+    pub width: f32
+    pub height: f32
+    pub view_box_fit: bool
+    pub ops: Vec<VectorOp>
+}
