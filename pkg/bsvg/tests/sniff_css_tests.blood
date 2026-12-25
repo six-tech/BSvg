@@ -1,0 +1,143 @@
+/// Unit tests for SVG/SVGZ sniffing, `svg_browser_only` diagnostics, and lean SVG CSS matcher (`REQ-10`).
+namespace bsvg
+
+priv fn sc_find_fixture(rel: str) -> str needs { std.sys.Fs } {
+    let p1 = "BSvg/pkg/bsvg/tests/fixtures/$rel"
+    if (std.sys.Fs.exists(p1) ?? false) { return p1 }
+    let p2 = "pkg/bsvg/tests/fixtures/$rel"
+    if (std.sys.Fs.exists(p2) ?? false) { return p2 }
+    "tests/fixtures/$rel"
+}
+
+test "sniff handles BOM, XML decl, comments, DOCTYPE internal subsets, and .svgz" {
+    assert sniff(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+    assert sniff(b"\xEF\xBB\xBF  \n<svg/>")
+    assert sniff(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- hi --><!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"><svg width=\"10\" height=\"10\"/>")
+    assert sniff(b"<!DOCTYPE svg [ <!ENTITY a \"b>\"> ]><svg>")
+    assert sniff(b"<!DOCTYPE svg [ <!ENTITY a \"]\"> ]><svg>")
+    assert sniff(b"<!DOCTYPE svg [ <!ENTITY a 'x]'> <!-- ] > ' --> ]><svg>")
+    assert sniff(b"<!DOCTYPE svg PUBLIC \"a>\" \"b[\" [ ]><svg>")
+    assert !sniff(b"<!DOCTYPE svg [ <!ENTITY a \"]\"> ]><html>")
+    assert !sniff(b"<!DOCTYPE svg [ <!-- ]><svg>")
+    assert !sniff(b"\x89PNG\r\n\x1a\n")
+    assert !sniff(b"\xFF\xD8\xFF\xE0")
+    assert !sniff(b"<html><svg></svg></html>")
+    assert !sniff(b"<svgx>")
+    assert !sniff(b"<?xml version=\"1.0\"")
+    assert !sniff(b"")
+
+    let gz_svg = std.compress.gzip.compress(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><rect width=\"24\" height=\"24\"/></svg>")
+    assert sniff(gz_svg.view_of())
+    let gz_bad = std.compress.gzip.compress(b"not an svg document")
+    assert !sniff(gz_bad.view_of())
+}
+
+test "svg_browser_only detects animate, keyframes/animation, external image, and foreignObject" {
+    provide { std.sys.SystemFs } {
+        let anim_bytes = std.sys.Fs.read(sc_find_fixture("dos/browser_only_animate_foreign.svg"))?
+        let w1 = svg_browser_only(anim_bytes.view_of())
+        let has_anim = false
+        let has_css_anim = false
+        let has_foreign = false
+        for i in 0..w1.len() {
+            match w1[i].kind {
+                .Animate => has_anim = true
+                .CssAnimation => has_css_anim = true
+                .ForeignObject => has_foreign = true
+                .ExternalImage => {}
+            }
+        }
+        assert has_anim
+        assert has_css_anim
+        assert has_foreign
+
+        let ext_bytes = std.sys.Fs.read(sc_find_fixture("dos/dos_external_image.svg"))?
+        let w2 = svg_browser_only(ext_bytes.view_of())
+        let has_ext = false
+        for i in 0..w2.len() {
+            if w2[i].kind is .ExternalImage { has_ext = true }
+        }
+        assert has_ext
+
+        let icon_bytes = std.sys.Fs.read(sc_find_fixture("legacy_icon.svg"))?
+        let w3 = svg_browser_only(icon_bytes.view_of())
+        assert w3.is_empty()
+    }
+}
+
+test "lean SVG CSS parser handles specificity, combinators, attributes, quirks, hsl, and url fallback" {
+    let svg_src: [u8] = """
+    <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" color="#1d4ed8">
+      <style>
+        @keyframes ignored { from { opacity: 0; } to { opacity: 1; } }
+        rect { fill: #111111; }
+        .box { fill: #222222; }
+        g > rect.box { fill: #333333; }
+        #hero { fill: #444444; }
+        rect[data-kind="warn"] { fill: hsl(120, 70%, 40%); }
+        rect + circle { fill: hsla(330, 80%, 50%, 0.5); }
+      </style>
+      <g fill="#db2777">
+        <rect class="box" x="0" y="0" width="10" height="10"/>
+        <rect id="hero" class="box" x="10" y="0" width="10" height="10" style="/**/fill: #00ff00; *stroke-width: 4;"/>
+        <rect data-kind="warn" x="20" y="0" width="10" height="10"/>
+        <circle cx="40" cy="10" r="5"/>
+        <rect x="0" y="20" width="10" height="10" style="fill: url(#missing) #0d9488"/>
+        <rect x="10" y="20" width="10" height="10" style="/**/fill: inherit;"/>
+      </g>
+    </svg>
+    """
+    let doc = SvgDocument.new()
+    parse_document_into(svg_src, mut doc)?
+    let sheet = CssStylesheet.new()
+    css_parse_document_styles(doc, mut sheet)
+    assert sheet.rules.len() == 6
+
+    let matched: Vec<CssMatchedRule> = []
+    let decls: Vec<CssDecl> = []
+    let root_inh = inherited_style_root(.None)
+    let root_loc = local_style_default()
+    let (r_inh, r_loc) = resolve_node_style(doc, sheet, doc.root, root_inh, root_loc, 64.0, 64.0, mut matched, mut decls)
+
+    // Find `<g>` element
+    let g_id = NODE_NONE
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].tag is .G { g_id = i.to_u32(); break }
+    }
+    assert g_id != NODE_NONE
+    let (g_inh, g_loc) = resolve_node_style(doc, sheet, g_id, r_inh, r_loc, 64.0, 64.0, mut matched, mut decls)
+
+    // Collect children elements under `<g>`
+    let kids: Vec<u32> = []
+    let ch = doc.nodes[g_id.to_u64()].first_child
+    while ch != NODE_NONE {
+        if !(doc.nodes[ch.to_u64()].tag is .TextNode) { kids.push(ch) }
+        ch = doc.nodes[ch.to_u64()].next_sibling
+    }
+    assert kids.len() == 6
+
+    // Child 0: `g > rect.box` beats `.box` and `rect` -> #333333
+    let (c0, _) = resolve_node_style(doc, sheet, kids[0], g_inh, g_loc, 64.0, 64.0, mut matched, mut decls)
+    assert c0.fill == StylePaint.Solid { color: Rgba8 { r: 0x33u8, g: 0x33u8, b: 0x33u8, a: 255u8 } }
+
+    // Child 1: inline `/**/fill: #00ff00; *stroke-width: 4;` overrides `#hero`
+    let (c1, _) = resolve_node_style(doc, sheet, kids[1], g_inh, g_loc, 64.0, 64.0, mut matched, mut decls)
+    assert c1.fill == StylePaint.Solid { color: Rgba8 { r: 0u8, g: 255u8, b: 0u8, a: 255u8 } }
+    assert c1.stroke_width == 4.0
+
+    // Child 2: `[data-kind="warn"]` -> hsl(120, 70%, 40%) = rgb(31, 173, 31)
+    let (c2, _) = resolve_node_style(doc, sheet, kids[2], g_inh, g_loc, 64.0, 64.0, mut matched, mut decls)
+    assert c2.fill is .Solid { color } && color.g > 165u8 && color.r < 40u8
+
+    // Child 3: `rect + circle` -> hsla(330, 80%, 50%, 0.5)
+    let (c3, _) = resolve_node_style(doc, sheet, kids[3], g_inh, g_loc, 64.0, 64.0, mut matched, mut decls)
+    assert c3.fill is .Solid { color } && color.a >= 127u8 && color.a <= 128u8
+
+    // Child 4: `url(#missing) #0d9488` parses fallback color cleanly
+    let (c4, _) = resolve_node_style(doc, sheet, kids[4], g_inh, g_loc, 64.0, 64.0, mut matched, mut decls)
+    assert c4.fill is .Url { fallback: .Color { color: Rgba8 { r: 0x0Du8, g: 0x94u8, b: 0x88u8, a: 255u8 } }, .. }
+
+    // Child 5: `/**/fill: inherit;` inherits `<g fill="#db2777">`
+    let (c5, _) = resolve_node_style(doc, sheet, kids[5], g_inh, g_loc, 64.0, 64.0, mut matched, mut decls)
+    assert c5.fill == StylePaint.Solid { color: Rgba8 { r: 0xDBu8, g: 0x27u8, b: 0x77u8, a: 255u8 } }
+}

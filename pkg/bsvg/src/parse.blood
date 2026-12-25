@@ -1,0 +1,667 @@
+/// XML-to-DOM parser, length/viewBox/preserveAspectRatio parsing, and intrinsic SVG sizing.
+namespace bsvg
+
+/// Parsed `viewBox="min_x min_y width height"`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ViewBox {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// Parsed `preserveAspectRatio` alignment and `meet`/`slice` mode.
+@derive(Copy, std.Eq, std.Show)
+pub struct AspectRatio {
+    pub has_align: bool
+    pub align_x: f64
+    pub align_y: f64
+    pub slice: bool
+}
+
+/// Parsed SVG length unit classification.
+@derive(Copy, std.Eq, std.Show)
+pub enum LengthUnit {
+    Px
+    Percent
+    Em
+    Ex
+}
+
+/// Parsed SVG length value with its unit.
+@derive(Copy, std.Eq, std.Show)
+pub struct SvgLength {
+    pub value: f64
+    pub unit: LengthUnit
+}
+
+/// Default `preserveAspectRatio` (`xMidYMid meet`).
+pub fn aspect_ratio_default() -> AspectRatio {
+    AspectRatio { has_align: true, align_x: 0.5, align_y: 0.5, slice: false }
+}
+
+/// Parses SVG or `.svgz` `bytes` into reusable `doc`, validating XML structure, UTF-8,
+/// `MAX_BYTES`, root `<svg>` element, and `MAX_DEPTH` (`1024`).
+pub fn parse_document_into(bytes: [u8], mut doc: SvgDocument) fails { SvgError } {
+    doc.reset()
+    decode_svg_bytes_into(bytes, mut doc.buf)?
+    let raw_len = doc.buf.len()
+    if raw_len == 0 {
+        fail .Invalid { msg: "empty SVG document" }
+    }
+    let start_off: u64 = if raw_len >= 3 && doc.buf[0] == 0xEFu8 && doc.buf[1] == 0xBBu8 && doc.buf[2] == 0xBFu8 {
+        3
+    } else {
+        0
+    }
+    let scanner = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: MAX_BYTES,
+        max_attributes: 65_536,
+        max_buffer_bytes: 0,
+        reject_duplicate_attrs: true,
+    })
+    scanner.push(doc.buf.view_of()[start_off..raw_len])
+    scanner.finish()
+
+    let stack: Vec<u32> = Vec.with_capacity<u32>(32)
+    let closed_root = false
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            xml.Error.Malformed { .. } => fail .Invalid { msg: "malformed XML" }
+            xml.Error.Truncated { .. } => fail .Invalid { msg: "truncated XML" }
+            xml.Error.TooLarge { .. } => fail .TooLarge
+            xml.Error.TooManyAttributes { .. } => fail .TooManyNodes
+            xml.Error.WrongState { .. } => fail .Invalid { msg: "malformed XML" }
+        }
+        match step {
+            .NeedMore => fail .Invalid { msg: "truncated XML" }
+            .Eof => break
+            .Token { token } => {
+                let sbuf = scanner.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if closed_root {
+                            fail .Invalid { msg: "trailing element after root" }
+                        }
+                        if stack.len() > MAX_DEPTH.to_u64() {
+                            fail .TooManyNodes
+                        }
+                        let local = token.local(sbuf)
+                        let tag = classify_svg_tag(local)
+                        if doc.root == NODE_NONE && !(tag is .Svg) {
+                            fail .Invalid { msg: "root element is not <svg>" }
+                        }
+                        let tag_name = ByteSpan {
+                            start: (start_off + token.local_start).to_u32(),
+                            end: (start_off + token.name_end).to_u32(),
+                        }
+                        let attr_start = doc.attrs.len().to_u32()
+                        let id_span = span_empty()
+                        let class_span = span_empty()
+                        let style_span = span_empty()
+                        let it = token.attrs(sbuf)
+                        while it.next(sbuf) is .Some(a) {
+                            let alocal = ByteSpan {
+                                start: (start_off + a.local_start).to_u32(),
+                                end: (start_off + a.name_end).to_u32(),
+                            }
+                            let aprefix = ByteSpan {
+                                start: (start_off + a.name_start).to_u32(),
+                                end: (start_off + a.prefix_end).to_u32(),
+                            }
+                            let is_xlink = a.prefix_end > a.name_start
+                                && std.bytes.eq(sbuf[a.name_start..a.prefix_end], b"xlink")
+                            let raw_v = sbuf[a.value_start..a.value_end]
+                            let val_span = if std.bytes.find_byte(raw_v, 0, raw_v.len(), '&') < raw_v.len() {
+                                parse_decode_into_doc_buf(mut doc, raw_v)
+                            } else {
+                                ByteSpan {
+                                    start: (start_off + a.value_start).to_u32(),
+                                    end: (start_off + a.value_end).to_u32(),
+                                }
+                            }
+                            let lname = sbuf[a.local_start..a.name_end]
+                            if a.prefix_end == a.name_start {
+                                if std.bytes.eq(lname, b"id") {
+                                    id_span = val_span
+                                } else if std.bytes.eq(lname, b"class") {
+                                    class_span = val_span
+                                } else if std.bytes.eq(lname, b"style") {
+                                    style_span = val_span
+                                }
+                            }
+                            doc.attrs.push(DomAttr {
+                                local: alocal,
+                                prefix: aprefix,
+                                value: val_span,
+                                is_xlink,
+                            })
+                        }
+                        let attr_len = doc.attrs.len().to_u32() - attr_start
+                        let parent_id = if stack.is_empty() { NODE_NONE } else { stack[stack.len() - 1] }
+                        let node_id = dom_push_node(mut doc, parent_id, SvgNode {
+                            tag,
+                            tag_name,
+                            parent: parent_id,
+                            first_child: NODE_NONE,
+                            last_child: NODE_NONE,
+                            next_sibling: NODE_NONE,
+                            prev_sibling: NODE_NONE,
+                            attr_start,
+                            attr_len,
+                            id_span,
+                            class_span,
+                            style_span,
+                        })
+                        if doc.root == NODE_NONE {
+                            doc.root = node_id
+                        }
+                        if tag is .Style {
+                            doc.has_style_tags = true
+                            doc.style_nodes.push(node_id)
+                        }
+                        if !id_span.is_empty() {
+                            let id_str = dom_span_to_str(doc.buf.view_of(), id_span)
+                            doc.has_ids = true
+                            if !doc.first_ids.contains(id_str) {
+                                doc.first_ids.insert(id_str.clone(), node_id)
+                            }
+                            doc.last_ids.insert(move id_str, node_id)
+                        }
+                        if token.kind is .StartTag {
+                            stack.push(node_id)
+                        } else if stack.is_empty() {
+                            closed_root = true
+                        }
+                    }
+                    .EndTag => {
+                        if stack.is_empty() {
+                            fail .Invalid { msg: "unexpected closing tag" }
+                        }
+                        let top_id = stack[stack.len() - 1]
+                        stack.truncate(stack.len() - 1)
+                        let open_sp = doc.nodes[top_id.to_u64()].tag_name
+                        let open_name = doc.buf.view_of()[open_sp.start.to_u64()..open_sp.end.to_u64()]
+                        let close_name = token.local(sbuf)
+                        if !std.bytes.eq(open_name, close_name) {
+                            fail .Invalid { msg: "mismatched closing tag" }
+                        }
+                        if stack.is_empty() {
+                            closed_root = true
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if !stack.is_empty() {
+                            let parent_id = stack[stack.len() - 1]
+                            let content = token.content(sbuf)
+                            if !content.is_empty() {
+                                let text_span = if token.kind is .Text
+                                    && std.bytes.find_byte(content, 0, content.len(), '&') < content.len()
+                                {
+                                    parse_decode_into_doc_buf(mut doc, content)
+                                } else {
+                                    ByteSpan {
+                                        start: (start_off + token.body_start).to_u32(),
+                                        end: (start_off + token.body_end).to_u32(),
+                                    }
+                                }
+                                let _ = dom_push_node(mut doc, parent_id, SvgNode {
+                                    tag: .TextNode,
+                                    tag_name: text_span,
+                                    parent: parent_id,
+                                    first_child: NODE_NONE,
+                                    last_child: NODE_NONE,
+                                    next_sibling: NODE_NONE,
+                                    prev_sibling: NODE_NONE,
+                                    attr_start: 0u32,
+                                    attr_len: 0u32,
+                                    id_span: span_empty(),
+                                    class_span: span_empty(),
+                                    style_span: span_empty(),
+                                })
+                            }
+                        }
+                    }
+                    .Comment | .Pi | .Declaration => {}
+                }
+            }
+        }
+    }
+    if doc.root == NODE_NONE || !stack.is_empty() {
+        fail .Invalid { msg: "incomplete XML document" }
+    }
+}
+
+/// Decodes XML entities from `raw` and appends the decoded bytes to `doc.buf`, returning the span.
+priv fn parse_decode_into_doc_buf(mut doc: SvgDocument, raw: [u8]) -> ByteSpan {
+    doc.decode_scratch.clear()
+    xml.decode_into(raw, mut doc.decode_scratch)
+    let start = doc.buf.len().to_u32()
+    doc.buf.push_bytes(doc.decode_scratch.view_of())
+    let end = doc.buf.len().to_u32()
+    ByteSpan { start, end }
+}
+
+/// Parses an SVG length attribute (`px`, `in`, `cm`, `mm`, `pt`, `pc`, `%`, `em`, `ex`).
+pub fn parse_svg_length(data: [u8], raw: ByteSpan) -> Option<SvgLength> {
+    let s = dom_trim_span(data, raw)
+    if s.is_empty() { return .None }
+    let a = s.start.to_u64()
+    let b = s.end.to_u64()
+    let .Some((val, next)) = css_parse_f64_at(data, a, b) else { return .None }
+    if !val.is_finite() { return .None }
+    let rest = dom_trim_span(data, ByteSpan { start: next.to_u32(), end: b.to_u32() })
+    let rlen = rest.len()
+    if rlen == 0u64 {
+        return .Some(SvgLength { value: val, unit: .Px })
+    }
+    let rs = rest.start.to_u64()
+    let re = rest.end.to_u64()
+    if rlen == 1u64 && data[rs] == '%' {
+        return .Some(SvgLength { value: val, unit: .Percent })
+    }
+    if rlen == 2u64 {
+        if std.bytes.eq_ignore_ascii_case(data, rs, re, "px") {
+            return .Some(SvgLength { value: val, unit: .Px })
+        }
+        if std.bytes.eq_ignore_ascii_case(data, rs, re, "in") {
+            return .Some(SvgLength { value: val * 96.0, unit: .Px })
+        }
+        if std.bytes.eq_ignore_ascii_case(data, rs, re, "cm") {
+            return .Some(SvgLength { value: val * (96.0 / 2.54), unit: .Px })
+        }
+        if std.bytes.eq_ignore_ascii_case(data, rs, re, "mm") {
+            return .Some(SvgLength { value: val * (96.0 / 25.4), unit: .Px })
+        }
+        if std.bytes.eq_ignore_ascii_case(data, rs, re, "pt") {
+            return .Some(SvgLength { value: val * (96.0 / 72.0), unit: .Px })
+        }
+        if std.bytes.eq_ignore_ascii_case(data, rs, re, "pc") {
+            return .Some(SvgLength { value: val * 16.0, unit: .Px })
+        }
+        if std.bytes.eq_ignore_ascii_case(data, rs, re, "em") {
+            return .Some(SvgLength { value: val, unit: .Em })
+        }
+        if std.bytes.eq_ignore_ascii_case(data, rs, re, "ex") {
+            return .Some(SvgLength { value: val, unit: .Ex })
+        }
+    }
+    .None
+}
+
+/// Resolves an `SvgLength` against `percent_ref` and `font_size` (default `12.0` CSS px).
+pub fn resolve_svg_length(len: SvgLength, percent_ref: f64, font_size: f64) -> f64 {
+    match len.unit {
+        .Px => len.value
+        .Percent => len.value * 0.01 * percent_ref
+        .Em => len.value * font_size
+        .Ex => len.value * (font_size * 0.5)
+    }
+}
+
+/// Parses a length span directly to CSS pixels, returning `fallback` on failure.
+pub fn parse_length_px(data: [u8], raw: ByteSpan, percent_ref: f64, font_size: f64, fallback: f64) -> f64 {
+    let .Some(l) = parse_svg_length(data, raw) else { return fallback }
+    let v = resolve_svg_length(l, percent_ref, font_size)
+    if v.is_finite() { v } else { fallback }
+}
+
+/// Parses a plain floating-point span, returning `fallback` if invalid or trailing junk exists.
+pub fn parse_f64_or(data: [u8], raw: ByteSpan, fallback: f64) -> f64 {
+    let s = dom_trim_span(data, raw)
+    if s.is_empty() { return fallback }
+    let .Some((v, next)) = css_parse_f64_at(data, s.start.to_u64(), s.end.to_u64()) else { return fallback }
+    if next != s.end.to_u64() || !v.is_finite() { return fallback }
+    v
+}
+
+/// Parses an SVG `viewBox` attribute (`x y width height`) requiring positive finite `width`/`height`.
+pub fn parse_view_box(data: [u8], raw: ByteSpan) -> Option<ViewBox> {
+    let i = raw.start.to_u64()
+    let end = raw.end.to_u64()
+    if end > data.len() { end = data.len() }
+    let nums: [f64; 4] = [0.0; 4]
+    let count: u64 = 0
+    while i < end {
+        while i < end && (dom_is_ws(data[i]) || data[i] == ',') { i += 1 }
+        if i >= end { break }
+        if count >= 4 { return .None }
+        let .Some((v, next)) = css_parse_f64_at(data, i, end) else { return .None }
+        nums[count] = v
+        count += 1
+        i = next
+    }
+    if count != 4 { return .None }
+    let w = nums[2]
+    let h = nums[3]
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return .None
+    }
+    .Some(ViewBox { x: nums[0], y: nums[1], width: w, height: h })
+}
+
+/// Parses an SVG `preserveAspectRatio` attribute (`[defer] <align> [meet|slice]`).
+pub fn parse_aspect_ratio(data: [u8], raw: ByteSpan) -> AspectRatio {
+    let i = raw.start.to_u64()
+    let end = raw.end.to_u64()
+    if end > data.len() { end = data.len() }
+    let tok1 = parse_next_word(data, mut i, end)
+    if tok1.is_empty() { return aspect_ratio_default() }
+    let s1 = data[tok1.start.to_u64()..tok1.end.to_u64()]
+    if std.bytes.eq(s1, b"defer") {
+        tok1 = parse_next_word(data, mut i, end)
+        if tok1.is_empty() { return aspect_ratio_default() }
+        s1 = data[tok1.start.to_u64()..tok1.end.to_u64()]
+    }
+    let has_align = true
+    let ax = 0.5
+    let ay = 0.5
+    if std.bytes.eq(s1, b"none") {
+        has_align = false
+    } else if s1.len() == 8 && s1[0] == 'x' && s1[4] == 'Y' {
+        let ox = parse_align_axis(s1[1..4])
+        let oy = parse_align_axis(s1[5..8])
+        if ox is .Some(vx) {
+            if oy is .Some(vy) {
+                ax = vx
+                ay = vy
+            }
+        }
+    }
+    let tok2 = parse_next_word(data, mut i, end)
+    let slice = !tok2.is_empty() && std.bytes.eq(data[tok2.start.to_u64()..tok2.end.to_u64()], b"slice")
+    AspectRatio { has_align, align_x: ax, align_y: ay, slice }
+}
+
+priv fn parse_align_axis(tok: [u8]) -> Option<f64> {
+    if std.bytes.eq(tok, b"Min") { return .Some(0.0) }
+    if std.bytes.eq(tok, b"Mid") { return .Some(0.5) }
+    if std.bytes.eq(tok, b"Max") { return .Some(1.0) }
+    .None
+}
+
+priv fn parse_next_word(data: [u8], mut i: u64, end: u64) -> ByteSpan {
+    while i < end && dom_is_ws(data[i]) { i += 1 }
+    let start = i
+    while i < end && !dom_is_ws(data[i]) { i += 1 }
+    ByteSpan { start: start.to_u32(), end: i.to_u32() }
+}
+
+/// Computes the transform mapping `vb` into `(target_w, target_h)` according to `ar`.
+pub fn view_box_transform(vb: ViewBox, ar: AspectRatio, target_w: f64, target_h: f64) -> Transform64 {
+    if !(vb.width > 0.0 && vb.height > 0.0 && target_w > 0.0 && target_h > 0.0) {
+        return tf64_identity()
+    }
+    let sx = target_w / vb.width
+    let sy = target_h / vb.height
+    let ax = 0.0
+    let ay = 0.0
+    if ar.has_align {
+        let s = if ar.slice {
+            if sx > sy { sx } else { sy }
+        } else {
+            if sx < sy { sx } else { sy }
+        }
+        sx = s
+        sy = s
+        ax = ar.align_x
+        ay = ar.align_y
+    }
+    let tx = (target_w - vb.width * sx) * ax - vb.x * sx
+    let ty = (target_h - vb.height * sy) * ay - vb.y * sy
+    Transform64 { a: sx, b: 0.0, c: 0.0, d: sy, e: tx, f: ty }
+}
+
+/// Computes the intrinsic `SvgSize` of an already-parsed `doc`, handling `width`/`height` units
+/// (`px/in/cm/mm/pt/pc/%/em/ex`), `viewBox` aspect-ratio completion, and drawn-bbox fallback.
+pub fn document_intrinsic_size(doc: SvgDocument, mut path_scratch: PathBuf) -> SvgSize fails { SvgError } {
+    if doc.root == NODE_NONE {
+        fail .Invalid { msg: "missing root <svg>" }
+    }
+    let buf = doc.buf.view_of()
+    let vb: Option<ViewBox> = if doc.attr(doc.root, "viewBox") is .Some(vsp) {
+        parse_view_box(buf, vsp)
+    } else {
+        .None
+    }
+    let root_font_size = if doc.attr(doc.root, "font-size") is .Some(fsp) {
+        let fs = parse_length_px(buf, fsp, 12.0, 12.0, 12.0)
+        if fs > 0.0 { fs } else { 12.0 }
+    } else {
+        12.0
+    }
+    let w_attr = doc.attr(doc.root, "width")
+    let h_attr = doc.attr(doc.root, "height")
+    let w_len: Option<SvgLength> = if w_attr is .Some(sp) { parse_svg_length(buf, sp) } else { .None }
+    let h_len: Option<SvgLength> = if h_attr is .Some(sp) { parse_svg_length(buf, sp) } else { .None }
+
+    // Reject explicit zero or negative dimensions immediately.
+    if w_len is .Some(wl) {
+        if wl.value <= 0.0 { fail .NoArea }
+    }
+    if h_len is .Some(hl) {
+        if hl.value <= 0.0 { fail .NoArea }
+    }
+
+    let final_w: f64 = 0.0
+    let final_h: f64 = 0.0
+    if vb is .Some(v) {
+        let w_is_pct = match w_len { .Some(wl) => wl.unit is .Percent, .None => false }
+        let h_is_pct = match h_len { .Some(hl) => hl.unit is .Percent, .None => false }
+        if w_len is .Some(wl) {
+            if h_len is .Some(hl) {
+                final_w = resolve_svg_length(wl, v.width, root_font_size)
+                final_h = resolve_svg_length(hl, v.height, root_font_size)
+            } else if !w_is_pct {
+                // One side alone (non-%) takes the other from viewBox aspect ratio.
+                final_w = resolve_svg_length(wl, v.width, root_font_size)
+                final_h = final_w * v.height / v.width
+            } else {
+                final_w = resolve_svg_length(wl, v.width, root_font_size)
+                final_h = v.height
+            }
+        } else if h_len is .Some(hl) {
+            if !h_is_pct {
+                final_h = resolve_svg_length(hl, v.height, root_font_size)
+                final_w = final_h * v.width / v.height
+            } else {
+                final_w = v.width
+                final_h = resolve_svg_length(hl, v.height, root_font_size)
+            }
+        } else {
+            final_w = v.width
+            final_h = v.height
+        }
+    } else {
+        // No viewBox: absolute lengths resolve directly; missing or `%` falls back to drawn bbox extent from (0,0).
+        let need_bbox = false
+        let w_abs: Option<f64> = match w_len {
+            .Some(wl) => {
+                if wl.unit is .Percent {
+                    need_bbox = true
+                    .None
+                } else {
+                    .Some(resolve_svg_length(wl, 0.0, root_font_size))
+                }
+            }
+            .None => {
+                need_bbox = true
+                .None
+            }
+        }
+        let h_abs: Option<f64> = match h_len {
+            .Some(hl) => {
+                if hl.unit is .Percent {
+                    need_bbox = true
+                    .None
+                } else {
+                    .Some(resolve_svg_length(hl, 0.0, root_font_size))
+                }
+            }
+            .None => {
+                need_bbox = true
+                .None
+            }
+        }
+        let bbox_w = 0.0
+        let bbox_h = 0.0
+        if need_bbox {
+            let bb = compute_drawn_bbox(doc, doc.root, tf64_identity(), 0u32, mut path_scratch)
+            if bb.valid {
+                bbox_w = if bb.max_x > 0.0 { bb.max_x } else { 0.0 }
+                bbox_h = if bb.max_y > 0.0 { bb.max_y } else { 0.0 }
+            }
+        }
+        final_w = match w_abs {
+            .Some(v) => v
+            .None => match w_len {
+                .Some(wl) => resolve_svg_length(wl, bbox_w, root_font_size)
+                .None => bbox_w
+            }
+        }
+        final_h = match h_abs {
+            .Some(v) => v
+            .None => match h_len {
+                .Some(hl) => resolve_svg_length(hl, bbox_h, root_font_size)
+                .None => bbox_h
+            }
+        }
+    }
+    if !(final_w > 0.0 && final_h > 0.0 && final_w.is_finite() && final_h.is_finite()) {
+        fail .NoArea
+    }
+    SvgSize { width: final_w.to_f32(), height: final_h.to_f32() }
+}
+
+/// Computes the intrinsic size of an SVG or `.svgz` byte slice in CSS pixels / logical points.
+pub fn size(bytes: [u8]) -> SvgSize fails { SvgError } {
+    let doc = SvgDocument.new()
+    parse_document_into(bytes, mut doc)?
+    let _ = check_text(doc)?
+    let p = path_buf_new(32)
+    document_intrinsic_size(doc, mut p)?
+}
+
+/// Rounds an intrinsic `SvgSize` to whole points (`>= 1`, clamped to `i32.MAX`).
+pub fn reported_size(sz: SvgSize) -> (i32, i32) {
+    (clamp_reported_side(sz.width), clamp_reported_side(sz.height))
+}
+
+priv fn clamp_reported_side(v: f32) -> i32 {
+    if !v.is_finite() {
+        return if v > 0.0f32 { std.i32.MAX } else { 1i32 }
+    }
+    let r = std.f32.round(v)
+    if r <= 1.0f32 {
+        1i32
+    } else if r >= 2147483647.0f32 {
+        std.i32.MAX
+    } else {
+        r.to_i32()
+    }
+}
+
+/// Computes an approximate user-space bounding box of rendered descendants under `node_id`.
+pub fn compute_drawn_bbox(
+    doc: SvgDocument,
+    node_id: u32,
+    parent_tf: Transform64,
+    depth: u32,
+    mut path: PathBuf,
+) -> Rect64 {
+    let out = rect64_empty()
+    if node_id == NODE_NONE || depth > 128u32 { return out }
+    let node = doc.nodes[node_id.to_u64()]
+    if is_non_rendered_tag(node.tag) { return out }
+    let buf = doc.buf.view_of()
+    let local_tf = if doc.attr(node_id, "transform") is .Some(tsp) {
+        parse_transform64(buf, tsp)
+    } else {
+        tf64_identity()
+    }
+    let ctm = tf64_mul(parent_tf, local_tf)
+    if node.tag is .Use {
+        if doc.href_attr(node_id) is .Some(hsp) {
+            if dom_parse_iri(buf, hsp) is .Some(id_sp) {
+                let id_str = dom_span_to_str(buf, id_sp)
+                if doc.lookup_first_id(id_str) is .Some(target_id) {
+                    let ux = if doc.attr(node_id, "x") is .Some(xsp) { parse_length_px(buf, xsp, 0.0, 12.0, 0.0) } else { 0.0 }
+                    let uy = if doc.attr(node_id, "y") is .Some(ysp) { parse_length_px(buf, ysp, 0.0, 12.0, 0.0) } else { 0.0 }
+                    let use_tf = if ux != 0.0 || uy != 0.0 { tf64_mul(ctm, tf64_translate(ux, uy)) } else { ctm }
+                    let sub = compute_drawn_bbox_expanded(doc, target_id, use_tf, depth + 1u32, mut path)
+                    rect64_union(mut out, sub)
+                }
+            }
+        }
+        return out
+    }
+    if node.tag is .Image {
+        let ix = if doc.attr(node_id, "x") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { 0.0 }
+        let iy = if doc.attr(node_id, "y") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { 0.0 }
+        let iw = if doc.attr(node_id, "width") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { 0.0 }
+        let ih = if doc.attr(node_id, "height") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { 0.0 }
+        if iw > 0.0 && ih > 0.0 {
+            rect64_union(mut out, rect64_transform(Rect64 { valid: true, min_x: ix, min_y: iy, max_x: ix + iw, max_y: iy + ih }, ctm))
+        }
+        return out
+    }
+    if build_shape_path(doc, node_id, 0.0, 0.0, 12.0, mut path) {
+        let bb = path_tight_bbox_transformed(path, ctm)
+        rect64_union(mut out, bb)
+    }
+    let child = node.first_child
+    while child != NODE_NONE {
+        let cn = doc.nodes[child.to_u64()]
+        if !(cn.tag is .TextNode) && !(cn.tag is .Symbol) {
+            let sub = compute_drawn_bbox(doc, child, ctm, depth + 1u32, mut path)
+            rect64_union(mut out, sub)
+        }
+        child = cn.next_sibling
+    }
+    out
+}
+
+priv fn compute_drawn_bbox_expanded(
+    doc: SvgDocument,
+    node_id: u32,
+    parent_tf: Transform64,
+    depth: u32,
+    mut path: PathBuf,
+) -> Rect64 {
+    if node_id == NODE_NONE || depth > 128u32 { return rect64_empty() }
+    let node = doc.nodes[node_id.to_u64()]
+    if node.tag is .Symbol {
+        let out = rect64_empty()
+        let child = node.first_child
+        while child != NODE_NONE {
+            let cn = doc.nodes[child.to_u64()]
+            if !(cn.tag is .TextNode) {
+                rect64_union(mut out, compute_drawn_bbox(doc, child, parent_tf, depth + 1u32, mut path))
+            }
+            child = cn.next_sibling
+        }
+        return out
+    }
+    compute_drawn_bbox(doc, node_id, parent_tf, depth, mut path)
+}
+
+/// Returns `true` for definition/metadata elements that are not rendered directly in place.
+@inline
+pub fn is_non_rendered_tag(tag: SvgTag) -> bool {
+    tag is .Defs
+        | .ClipPath
+        | .Mask
+        | .Pattern
+        | .Marker
+        | .LinearGradient
+        | .RadialGradient
+        | .Filter
+        | .Style
+        | .Title
+        | .Desc
+        | .Metadata
+        | .Script
+        | .ForeignObject
+}

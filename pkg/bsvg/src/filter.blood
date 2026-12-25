@@ -1,0 +1,840 @@
+/// SVG `<filter>` execution engine supporting all 8 required primitives:
+/// `feGaussianBlur`, `feDropShadow`, `feOffset`, `feColorMatrix`, `feBlend`,
+/// `feComposite`, `feFlood`, and `feMerge`.
+namespace bsvg
+
+/// Offscreen premultiplied RGBA8 buffer covering a pixel rectangle `(x, y, w, h)` in canvas space.
+pub struct FilterSurface {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn filter_surface_new(x: i32, y: i32, width: u32, height: u32) -> FilterSurface {
+    let bytes = width.to_u64() * height.to_u64() * 4u64
+    FilterSurface { x, y, width, height, pixels: Vec.filled<u8>(bytes, 0u8) }
+}
+
+priv struct NamedSurface {
+    name: str
+    surf: FilterSurface
+}
+
+/// Applies the `<filter>` chain referenced by `filter_nid` to `source_graphic` (premultiplied
+/// full-canvas buffer `canvas_w x canvas_h`) for an element with user-space `user_bb` and `ctm`.
+pub fn apply_svg_filter(
+    doc: SvgDocument,
+    filter_nid: u32,
+    source_graphic: [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    user_bb: Rect64,
+    ctm: Transform64,
+) -> Option<FilterSurface> {
+    if filter_nid == NODE_NONE || !(doc.nodes[filter_nid.to_u64()].tag is .Filter) { return .None }
+    let buf = doc.buf.view_of()
+    let user_space = if doc.attr(filter_nid, "filterUnits") is .Some(sp) {
+        std.bytes.eq(doc.span_bytes(dom_trim_span(buf, sp)), b"userSpaceOnUse")
+    } else {
+        false
+    }
+    let rx = 0.0; let ry = 0.0; let rw = 0.0; let rh = 0.0
+    if user_space {
+        rx = if doc.attr(filter_nid, "x") is .Some(sp) { parse_length_px(buf, sp, canvas_w.to_f64(), 12.0, 0.0) } else { 0.0 }
+        ry = if doc.attr(filter_nid, "y") is .Some(sp) { parse_length_px(buf, sp, canvas_h.to_f64(), 12.0, 0.0) } else { 0.0 }
+        rw = if doc.attr(filter_nid, "width") is .Some(sp) { parse_length_px(buf, sp, canvas_w.to_f64(), 12.0, canvas_w.to_f64()) } else { canvas_w.to_f64() }
+        rh = if doc.attr(filter_nid, "height") is .Some(sp) { parse_length_px(buf, sp, canvas_h.to_f64(), 12.0, canvas_h.to_f64()) } else { canvas_h.to_f64() }
+    } else if user_bb.valid {
+        let bw = user_bb.max_x - user_bb.min_x
+        let bh = user_bb.max_y - user_bb.min_y
+        let fx = if doc.attr(filter_nid, "x") is .Some(sp) { parse_obb_coord(buf, sp, -0.1) } else { -0.1 }
+        let fy = if doc.attr(filter_nid, "y") is .Some(sp) { parse_obb_coord(buf, sp, -0.1) } else { -0.1 }
+        let fw = if doc.attr(filter_nid, "width") is .Some(sp) { parse_obb_coord(buf, sp, 1.2) } else { 1.2 }
+        let fh = if doc.attr(filter_nid, "height") is .Some(sp) { parse_obb_coord(buf, sp, 1.2) } else { 1.2 }
+        rx = user_bb.min_x + fx * bw
+        ry = user_bb.min_y + fy * bh
+        rw = fw * bw
+        rh = fh * bh
+    } else {
+        return .None
+    }
+    if !(rw > 0.0 && rh > 0.0) { return .None }
+    let treg = rect64_transform(Rect64 { valid: true, min_x: rx, min_y: ry, max_x: rx + rw, max_y: ry + rh }, ctm)
+    if !treg.valid { return .None }
+
+    // Clamp filter execution region to canvas bounds (matching resvg `IntRect`: floor(x,y) + ceil(w,h)).
+    let reg_x0 = std.f64.floor(treg.min_x).to_i32()
+    let reg_y0 = std.f64.floor(treg.min_y).to_i32()
+    let reg_w = std.f64.ceil(treg.max_x - treg.min_x).to_i32()
+    let reg_h = std.f64.ceil(treg.max_y - treg.min_y).to_i32()
+    let reg_x1 = reg_x0 + reg_w
+    let reg_y1 = reg_y0 + reg_h
+    if reg_x0 < 0 { reg_x0 = 0 }
+    if reg_y0 < 0 { reg_y0 = 0 }
+    if reg_x1 > canvas_w.to_i32() { reg_x1 = canvas_w.to_i32() }
+    if reg_y1 > canvas_h.to_i32() { reg_y1 = canvas_h.to_i32() }
+    if reg_x1 <= reg_x0 || reg_y1 <= reg_y0 { return .None }
+    let fw = (reg_x1 - reg_x0).to_u32()
+    let fh = (reg_y1 - reg_y0).to_u32()
+
+    // Extract SourceGraphic crop for the filter region.
+    let src_g = filter_surface_new(reg_x0, reg_y0, fw, fh)
+    for y in 0..fh {
+        let sy = (reg_y0 + y.to_i32()).to_u64()
+        let src_off = (sy * canvas_w.to_u64() + reg_x0.to_u64()) * 4u64
+        let dst_off = y.to_u64() * fw.to_u64() * 4u64
+        let row_bytes = fw.to_u64() * 4u64
+        let ds = src_g.pixels.slice_mut(dst_off, dst_off + row_bytes)
+        for k in 0..row_bytes { ds[k] = source_graphic[src_off + k] }
+    }
+
+    let (sx, sy) = ctm.get_scale()
+    let filter_linear = filter_is_linear_rgb(doc, filter_nid)
+    let results: Vec<NamedSurface> = []
+    let last_surf: Option<FilterSurface> = .None
+
+    let child = doc.nodes[filter_nid.to_u64()].first_child
+    while child != NODE_NONE {
+        let cn = doc.nodes[child.to_u64()]
+        if !(cn.tag is .TextNode) {
+            let prim_linear = filter_prim_linear_rgb(doc, child, filter_linear)
+            let out_opt: Option<FilterSurface> = match cn.tag {
+                .FeGaussianBlur => {
+                    let inp = filter_get_input(doc, child, "in", src_g, last_surf, results)
+                    let (sdx, sdy) = filter_parse_two_nums(doc, child, "stdDeviation", 0.0, 0.0)
+                    let res = filter_gaussian_blur(inp, sdx * sx, sdy * sy, prim_linear)
+                    .Some(move res)
+                }
+                .FeDropShadow => {
+                    let inp = filter_get_input(doc, child, "in", src_g, last_surf, results)
+                    let dx = if doc.attr(child, "dx") is .Some(sp) { parse_f64_or(buf, sp, 2.0) } else { 2.0 }
+                    let dy = if doc.attr(child, "dy") is .Some(sp) { parse_f64_or(buf, sp, 2.0) } else { 2.0 }
+                    let (sdx, sdy) = filter_parse_two_nums(doc, child, "stdDeviation", 2.0, 2.0)
+                    let fcol = filter_parse_flood_color(doc, child)
+                    let fop = filter_parse_flood_opacity(doc, child)
+                    let res = filter_drop_shadow(inp, dx * sx, dy * sy, sdx * sx, sdy * sy, fcol, fop, prim_linear)
+                    .Some(move res)
+                }
+                .FeOffset => {
+                    let inp = filter_get_input(doc, child, "in", src_g, last_surf, results)
+                    let dx = if doc.attr(child, "dx") is .Some(sp) { parse_f64_or(buf, sp, 0.0) } else { 0.0 }
+                    let dy = if doc.attr(child, "dy") is .Some(sp) { parse_f64_or(buf, sp, 0.0) } else { 0.0 }
+                    let res = filter_offset(inp, dx * sx, dy * sy)
+                    .Some(move res)
+                }
+                .FeColorMatrix => {
+                    let inp = filter_get_input(doc, child, "in", src_g, last_surf, results)
+                    let res = filter_color_matrix(doc, child, inp, prim_linear)
+                    .Some(move res)
+                }
+                .FeBlend => {
+                    let inp1 = filter_get_input(doc, child, "in", src_g, last_surf, results)
+                    let inp2 = filter_get_input(doc, child, "in2", src_g, last_surf, results)
+                    let mode: BlendMode = if doc.attr(child, "mode") is .Some(sp) {
+                        let tv = dom_trim_span(buf, sp)
+                        css_parse_blend_mode(doc.span_bytes(tv)) ?? .SourceOver
+                    } else {
+                        .SourceOver
+                    }
+                    let res = filter_blend(inp1, inp2, mode, prim_linear)
+                    .Some(move res)
+                }
+                .FeComposite => {
+                    let inp1 = filter_get_input(doc, child, "in", src_g, last_surf, results)
+                    let inp2 = filter_get_input(doc, child, "in2", src_g, last_surf, results)
+                    let op = filter_parse_composite_op(doc, child)
+                    let res = filter_composite(inp1, inp2, op, prim_linear)
+                    .Some(move res)
+                }
+                .FeFlood => {
+                    let fcol = filter_parse_flood_color(doc, child)
+                    let fop = filter_parse_flood_opacity(doc, child)
+                    let res = filter_flood(reg_x0, reg_y0, fw, fh, fcol, fop)
+                    .Some(move res)
+                }
+                .FeMerge => {
+                    let res = filter_merge(doc, child, src_g, last_surf, results, prim_linear)
+                    .Some(move res)
+                }
+                _ => .None
+            }
+            if out_opt is .Some(out_surf) {
+                if doc.attr(child, "result") is .Some(rsp) {
+                    let rname = dom_span_to_str(buf, dom_trim_span(buf, rsp))
+                    if !rname.is_empty() {
+                        results.push(NamedSurface { name: move rname, surf: out_surf.clone() })
+                    }
+                }
+                last_surf = .Some(move out_surf)
+            }
+        }
+        child = cn.next_sibling
+    }
+    last_surf
+}
+
+priv fn filter_is_linear_rgb(doc: SvgDocument, nid: u32) -> bool {
+    let buf = doc.buf.view_of()
+    if doc.attr(nid, "color-interpolation-filters") is .Some(sp) {
+        let tv = dom_trim_span(buf, sp)
+        if std.bytes.eq_ignore_ascii_case(doc.span_bytes(tv), 0, tv.len(), "srgb") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn filter_prim_linear_rgb(doc: SvgDocument, nid: u32, inherited: bool) -> bool {
+    let buf = doc.buf.view_of()
+    if doc.attr(nid, "color-interpolation-filters") is .Some(sp) {
+        let tv = dom_trim_span(buf, sp)
+        let bs = doc.span_bytes(tv)
+        if std.bytes.eq_ignore_ascii_case(bs, 0, bs.len(), "srgb") { return false }
+        if std.bytes.eq_ignore_ascii_case(bs, 0, bs.len(), "linearrgb") { return true }
+    }
+    inherited
+}
+
+priv fn filter_get_input(
+    doc: SvgDocument,
+    prim_nid: u32,
+    attr_name: str,
+    src_g: FilterSurface,
+    last_surf: Option<FilterSurface>,
+    results: Vec<NamedSurface>,
+) -> FilterSurface {
+    let buf = doc.buf.view_of()
+    let name_opt: Option<str> = if doc.attr(prim_nid, attr_name) is .Some(sp) {
+        .Some(dom_span_to_str(buf, dom_trim_span(buf, sp)))
+    } else {
+        .None
+    }
+    if name_opt is .Some(nm) {
+        if nm == "SourceGraphic" {
+            return src_g.clone()
+        }
+        if nm == "SourceAlpha" {
+            return filter_extract_alpha(src_g)
+        }
+        // Search named results backwards (latest wins).
+        let i = results.len()
+        while i > 0 {
+            i -= 1
+            if results[i].name == nm {
+                return results[i].surf.clone()
+            }
+        }
+    }
+    if last_surf is .Some(ls) {
+        ls.clone()
+    } else {
+        src_g.clone()
+    }
+}
+
+priv fn filter_extract_alpha(src: FilterSurface) -> FilterSurface {
+    let out = filter_surface_new(src.x, src.y, src.width, src.height)
+    let n = src.pixels.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        out.pixels[i + 3] = src.pixels[i + 3]
+        i += 4
+    }
+    out
+}
+
+priv fn filter_parse_two_nums(doc: SvgDocument, nid: u32, attr_name: str, def_x: f64, def_y: f64) -> (f64, f64) {
+    let .Some(sp) = doc.attr(nid, attr_name) else { return (def_x, def_y) }
+    let buf = doc.buf.view_of()
+    let a = sp.start.to_u64()
+    let b = sp.end.to_u64()
+    while a < b && dom_is_ws(buf[a]) { a += 1 }
+    let .Some((v1, i1)) = css_parse_f64_at(buf, a, b) else { return (def_x, def_y) }
+    let i = i1
+    while i < b && (dom_is_ws(buf[i]) || buf[i] == ',') { i += 1 }
+    if i < b {
+        if css_parse_f64_at(buf, i, b) is .Some((v2, _)) {
+            return (v1, v2)
+        }
+    }
+    (v1, v1)
+}
+
+priv fn filter_parse_flood_color(doc: SvgDocument, nid: u32) -> Rgba8 {
+    let buf = doc.buf.view_of()
+    let col = Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+    if doc.attr(nid, "flood-color") is .Some(sp) {
+        if css_parse_color(buf, sp) is .Some(c) { col = c }
+    }
+    let st = doc.nodes[nid.to_u64()].style_span
+    if !st.is_empty() {
+        let decls: Vec<CssDecl> = []
+        css_parse_inline_decls(buf, st, mut decls)
+        for k in 0..decls.len() {
+            let nm = doc.span_bytes(decls[k].name)
+            if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "flood-color") {
+                if css_parse_color(buf, decls[k].value) is .Some(c) { col = c }
+            }
+        }
+    }
+    col
+}
+
+priv fn filter_parse_flood_opacity(doc: SvgDocument, nid: u32) -> f64 {
+    let buf = doc.buf.view_of()
+    let op = 1.0
+    if doc.attr(nid, "flood-opacity") is .Some(sp) {
+        op = filter_clamp01(parse_f64_or(buf, sp, 1.0))
+    }
+    let st = doc.nodes[nid.to_u64()].style_span
+    if !st.is_empty() {
+        let decls: Vec<CssDecl> = []
+        css_parse_inline_decls(buf, st, mut decls)
+        for k in 0..decls.len() {
+            let nm = doc.span_bytes(decls[k].name)
+            if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "flood-opacity") {
+                op = filter_clamp01(parse_f64_or(buf, decls[k].value, 1.0))
+            }
+        }
+    }
+    op
+}
+
+// --- sRGB <-> linearRGB conversion helpers (for `color-interpolation-filters: linearRGB`) ---
+
+priv fn srgb_to_linear_f64(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn linear_to_srgb_f64(c: f64) -> f64 {
+    if !(c > 0.0) {
+        0.0
+    } else if c >= 1.0 {
+        1.0
+    } else if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn filter_buf_srgb_to_linear(mut pixels: Vec<u8>) {
+    let n = pixels.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = pixels[i + 3].to_u32()
+        if a > 0u32 {
+            let af = a.to_f32() / 255.0f32
+            for ch in 0u64..3u64 {
+                let c = pixels[i + ch].to_u32()
+                let straight = if a == 255u32 { c } else {
+                    let u = (c.to_f32() / af + 0.5f32).to_u32()
+                    if u > 255u32 { 255u32 } else { u }
+                }
+                let lin_u8 = (srgb_to_linear_f64(straight.to_f64() / 255.0) * 255.0 + 0.5).to_u32()
+                let pre = if a == 255u32 { lin_u8 } else { (lin_u8.to_f32() * af + 0.5f32).to_u32() }
+                pixels[i + ch] = (if pre > a { a } else { pre }).to_u8()
+            }
+        }
+        i += 4
+    }
+}
+
+priv fn filter_buf_linear_to_srgb(mut pixels: Vec<u8>) {
+    let n = pixels.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = pixels[i + 3].to_u32()
+        if a > 0u32 {
+            let af = a.to_f32() / 255.0f32
+            for ch in 0u64..3u64 {
+                let c = pixels[i + ch].to_u32()
+                let straight = if a == 255u32 { c } else {
+                    let u = (c.to_f32() / af + 0.5f32).to_u32()
+                    if u > 255u32 { 255u32 } else { u }
+                }
+                let sr_u8 = (linear_to_srgb_f64(straight.to_f64() / 255.0) * 255.0 + 0.5).to_u32()
+                let pre = if a == 255u32 { sr_u8 } else { (sr_u8.to_f32() * af + 0.5f32).to_u32() }
+                pixels[i + ch] = (if pre > a { a } else { pre }).to_u8()
+            }
+        }
+        i += 4
+    }
+}
+
+// --- Primitive implementations ---
+
+/// `resvg 0.49.0`-exact Gaussian blur: 5-step Kovesi `box_blur` when `sigma_x >= 2.0 || sigma_y >= 2.0`,
+/// and 4-step Alvarez-Mazorra `iir_blur` otherwise.
+priv fn filter_gaussian_blur(inp: FilterSurface, sigma_x: f64, sigma_y: f64, linear: bool) -> FilterSurface {
+    let out = inp.clone()
+    let sx = if sigma_x >= 0.05 && sigma_x.is_finite() { sigma_x } else { 0.0 }
+    let sy = if sigma_y >= 0.05 && sigma_y.is_finite() { sigma_y } else { 0.0 }
+    if sx == 0.0 && sy == 0.0 { return out }
+    if linear { filter_buf_srgb_to_linear(mut out.pixels) }
+    filter_blur_in_place(mut out.pixels, out.width.to_u64(), out.height.to_u64(), sx, sy)
+    if linear { filter_buf_linear_to_srgb(mut out.pixels) }
+    out
+}
+
+priv fn filter_blur_in_place(mut pixels: Vec<u8>, w: u64, h: u64, sx: f64, sy: f64) {
+    if w == 0 || h == 0 || (sx == 0.0 && sy == 0.0) { return }
+    if sx >= 2.0 || sy >= 2.0 {
+        filter_box_blur_5step(mut pixels, w, h, sx.to_f32(), sy.to_f32())
+    } else {
+        filter_iir_blur_4step(mut pixels, w, h, sx, sy)
+    }
+}
+
+priv fn filter_create_box_gauss(sigma: f32) -> [u64; 5] {
+    if !(sigma > 0.0f32) {
+        return [1u64, 1u64, 1u64, 1u64, 1u64]
+    }
+    let n = 5.0f32
+    let w_ideal = std.f32.sqrt(12.0f32 * sigma * sigma / n) + 1.0f32
+    let wl = std.f32.floor(w_ideal).to_i32()
+    if (wl & 1i32) == 0i32 { wl -= 1i32 }
+    if wl < 1i32 { wl = 1i32 }
+    let wu = wl + 2i32
+    let wlf = wl.to_f32()
+    let m_ideal = (12.0f32 * sigma * sigma - n * wlf * wlf - 4.0f32 * n * wlf - 3.0f32 * n) / (-4.0f32 * wlf - 4.0f32)
+    // Rust `f32::round` (half away from zero).
+    let m_i = if m_ideal >= 0.0f32 {
+        std.f32.floor(m_ideal + 0.5f32).to_i32()
+    } else {
+        -std.f32.floor(-m_ideal + 0.5f32).to_i32()
+    }
+    let m: u64 = if m_i <= 0i32 { 0u64 } else if m_i >= 5i32 { 5u64 } else { m_i.to_u64() }
+    let wlu = wl.to_u64()
+    let wuu = wu.to_u64()
+    [
+        if 0u64 < m { wlu } else { wuu },
+        if 1u64 < m { wlu } else { wuu },
+        if 2u64 < m { wlu } else { wuu },
+        if 3u64 < m { wlu } else { wuu },
+        if 4u64 < m { wlu } else { wuu },
+    ]
+}
+
+@inline
+priv fn filter_fast_round_u8(x: f32) -> u8 {
+    // IEEE-754 f32 ties-to-even magic rounding matching `resvg 0.49.0` `box_blur`.
+    let r = (x + 12582912.0f32) - 12582912.0f32
+    if !(r > 0.0f32) { 0u8 } else if r >= 255.0f32 { 255u8 } else { r.to_u8() }
+}
+
+priv fn filter_box_blur_5step(mut pixels: Vec<u8>, w: u64, h: u64, sx: f32, sy: f32) {
+    let boxes_h = filter_create_box_gauss(sx)
+    let boxes_v = filter_create_box_gauss(sy)
+    let backbuf: Vec<u8> = Vec.filled<u8>(pixels.len(), 0u8)
+    for step in 0u64..5u64 {
+        let rv = (boxes_v[step] - 1u64) / 2u64
+        let rh = (boxes_h[step] - 1u64) / 2u64
+        filter_box_pass_v(pixels.view_of(), mut backbuf, w, h, rv)
+        filter_box_pass_h(backbuf.view_of(), mut pixels, w, h, rh)
+    }
+}
+
+priv fn filter_box_pass_h(src: [u8], mut dst: Vec<u8>, w: u64, h: u64, rad: u64) {
+    if rad == 0u64 {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return
+    }
+    let iarr = 1.0f32 / (2u64 * rad + 1u64).to_f32()
+    for y in 0..h {
+        let row = y * w * 4u64
+        for x in 0..w {
+            let sr = 0u32; let sg = 0u32; let sb = 0u32; let sa = 0u32
+            let k_start = if x >= rad { x - rad } else { 0u64 }
+            let k_end = if x + rad < w { x + rad } else { w - 1u64 }
+            let kx = k_start
+            while kx <= k_end {
+                let off = row + kx * 4u64
+                sr += src[off].to_u32()
+                sg += src[off + 1].to_u32()
+                sb += src[off + 2].to_u32()
+                sa += src[off + 3].to_u32()
+                kx += 1
+            }
+            let doff = row + x * 4u64
+            dst[doff] = filter_fast_round_u8(sr.to_f32() * iarr)
+            dst[doff + 1] = filter_fast_round_u8(sg.to_f32() * iarr)
+            dst[doff + 2] = filter_fast_round_u8(sb.to_f32() * iarr)
+            dst[doff + 3] = filter_fast_round_u8(sa.to_f32() * iarr)
+        }
+    }
+}
+
+priv fn filter_box_pass_v(src: [u8], mut dst: Vec<u8>, w: u64, h: u64, rad: u64) {
+    if rad == 0u64 {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return
+    }
+    let iarr = 1.0f32 / (2u64 * rad + 1u64).to_f32()
+    for y in 0..h {
+        let y_start = if y >= rad { y - rad } else { 0u64 }
+        let y_end = if y + rad < h { y + rad } else { h - 1u64 }
+        for x in 0..w {
+            let sr = 0u32; let sg = 0u32; let sb = 0u32; let sa = 0u32
+            let ky = y_start
+            while ky <= y_end {
+                let off = (ky * w + x) * 4u64
+                sr += src[off].to_u32()
+                sg += src[off + 1].to_u32()
+                sb += src[off + 2].to_u32()
+                sa += src[off + 3].to_u32()
+                ky += 1
+            }
+            let doff = (y * w + x) * 4u64
+            dst[doff] = filter_fast_round_u8(sr.to_f32() * iarr)
+            dst[doff + 1] = filter_fast_round_u8(sg.to_f32() * iarr)
+            dst[doff + 2] = filter_fast_round_u8(sb.to_f32() * iarr)
+            dst[doff + 3] = filter_fast_round_u8(sa.to_f32() * iarr)
+        }
+    }
+}
+
+priv fn filter_iir_coeffs(sigma: f64) -> (f64, f64) {
+    let lam = (sigma * sigma) / 8.0
+    let dnu = (1.0 + 2.0 * lam - std.f64.sqrt(1.0 + 4.0 * lam)) / (2.0 * lam)
+    (lam, dnu)
+}
+
+priv fn filter_iir_blur_4step(mut pixels: Vec<u8>, w: u64, h: u64, sx: f64, sy: f64) {
+    let (lam_x, dnu_x): (f64, f64) = if sx > 0.0 { filter_iir_coeffs(sx) } else { (1.0, 1.0) }
+    let (lam_y, dnu_y): (f64, f64) = if sy > 0.0 { filter_iir_coeffs(sy) } else { (1.0, 1.0) }
+    let base = std.f64.sqrt(dnu_x * dnu_y) / std.f64.sqrt(lam_x * lam_y)
+    let p2 = base * base
+    let p4 = p2 * p2
+    let post_scale = p4 * p4
+    let n = w * h
+    let buf: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for ch in 0u64..4u64 {
+        for i in 0..n {
+            buf[i] = pixels[i * 4u64 + ch].to_f64() / 255.0
+        }
+        if sx > 0.0 {
+            for y in 0..h {
+                let row = y * w
+                for _ in 0u64..4u64 {
+                    for x in 1..w {
+                        buf[row + x] = buf[row + x] + dnu_x * buf[row + x - 1u64]
+                    }
+                    let x = w - 1u64
+                    while x > 0u64 {
+                        buf[row + x - 1u64] = buf[row + x - 1u64] + dnu_x * buf[row + x]
+                        x -= 1u64
+                    }
+                }
+            }
+        }
+        if sy > 0.0 {
+            for x in 0..w {
+                for _ in 0u64..4u64 {
+                    for y in 1..h {
+                        buf[y * w + x] = buf[y * w + x] + dnu_y * buf[(y - 1u64) * w + x]
+                    }
+                    let y = h - 1u64
+                    while y > 0u64 {
+                        buf[(y - 1u64) * w + x] = buf[(y - 1u64) * w + x] + dnu_y * buf[y * w + x]
+                        y -= 1u64
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            let v = buf[i] * post_scale * 255.0
+            pixels[i * 4u64 + ch] = filter_clamp(v, 0.0, 255.0).to_u8()
+        }
+    }
+}
+
+priv fn filter_offset(inp: FilterSurface, dx: f64, dy: f64) -> FilterSurface {
+    let out = filter_surface_new(inp.x, inp.y, inp.width, inp.height)
+    let ix = dx.to_i32().to_i64()
+    let iy = dy.to_i32().to_i64()
+    let w = inp.width.to_i64()
+    let h = inp.height.to_i64()
+    for y in 0..h {
+        let sy = y - iy
+        if sy < 0 || sy >= h { continue }
+        for x in 0..w {
+            let sx = x - ix
+            if sx < 0 || sx >= w { continue }
+            let soff = (sy.to_u64() * inp.width.to_u64() + sx.to_u64()) * 4u64
+            let doff = (y.to_u64() * inp.width.to_u64() + x.to_u64()) * 4u64
+            out.pixels[doff] = inp.pixels[soff]
+            out.pixels[doff + 1] = inp.pixels[soff + 1]
+            out.pixels[doff + 2] = inp.pixels[soff + 2]
+            out.pixels[doff + 3] = inp.pixels[soff + 3]
+        }
+    }
+    out
+}
+
+priv fn filter_drop_shadow(
+    inp: FilterSurface,
+    dx: f64, dy: f64,
+    sdx: f64, sdy: f64,
+    flood_color: Rgba8,
+    flood_opacity: f64,
+    linear: bool,
+) -> FilterSurface {
+    let inp_cs = inp.clone()
+    if linear { filter_buf_srgb_to_linear(mut inp_cs.pixels) }
+    let shadow = inp_cs.clone()
+    let sx = if sdx >= 0.05 && sdx.is_finite() { sdx } else { 0.0 }
+    let sy = if sdy >= 0.05 && sdy.is_finite() { sdy } else { 0.0 }
+    filter_blur_in_place(mut shadow.pixels, shadow.width.to_u64(), shadow.height.to_u64(), sx, sy)
+
+    // Colorize shadow in sRGB float matching `resvg 0.49.0` `apply_drop_shadow`.
+    let fop_u8 = (filter_clamp01(flood_opacity) * 255.0 + 0.5).to_u32()
+    let fop_f = fop_u8.to_f32() / 255.0f32
+    let fr = flood_color.r.to_f32() / 255.0f32
+    let fg = flood_color.g.to_f32() / 255.0f32
+    let fb = flood_color.b.to_f32() / 255.0f32
+    let n = shadow.pixels.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = shadow.pixels[i + 3]
+        if a == 0u8 {
+            shadow.pixels[i] = 0u8
+            shadow.pixels[i + 1] = 0u8
+            shadow.pixels[i + 2] = 0u8
+        } else {
+            let fa = fop_f * (a.to_f32() / 255.0f32)
+            shadow.pixels[i] = (fr * fa * 255.0f32 + 0.5f32).to_u8()
+            shadow.pixels[i + 1] = (fg * fa * 255.0f32 + 0.5f32).to_u8()
+            shadow.pixels[i + 2] = (fb * fa * 255.0f32 + 0.5f32).to_u8()
+            shadow.pixels[i + 3] = (fa * 255.0f32 + 0.5f32).to_u8()
+        }
+        i += 4
+    }
+    if linear { filter_buf_srgb_to_linear(mut shadow.pixels) }
+    let shifted = filter_offset(shadow, dx, dy)
+    let out = filter_surface_new(shifted.x, shifted.y, shifted.width, shifted.height)
+    let out_len = out.pixels.len()
+    let d1 = inp_cs.pixels.view_of()
+    let d2 = shifted.pixels.view_of()
+    let ds = out.pixels.slice_mut(0, out_len)
+    let k: u64 = 0
+    while k + 4 <= out_len {
+        let p1 = std.bytes.load_u32_le(d1, k)
+        let p2 = std.bytes.load_u32_le(d2, k)
+        std.bytes.store_u32_le_slice(mut ds, k, composite_pixel_op(p1, p2, .Over))
+        k += 4
+    }
+    if linear { filter_buf_linear_to_srgb(mut out.pixels) }
+    out
+}
+
+priv fn filter_flood(x: i32, y: i32, w: u32, h: u32, col: Rgba8, op: f64) -> FilterSurface {
+    let out = filter_surface_new(x, y, w, h)
+    let px = pack_premul(col, op)
+    let n = out.pixels.len()
+    let ds = out.pixels.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.bytes.store_u32_le_slice(mut ds, i, px)
+        i += 4
+    }
+    out
+}
+
+priv fn filter_color_matrix(doc: SvgDocument, nid: u32, inp: FilterSurface, linear: bool) -> FilterSurface {
+    let buf = doc.buf.view_of()
+    let kind_sp = if doc.attr(nid, "type") is .Some(sp) { dom_trim_span(buf, sp) } else { span_empty() }
+    let kind_b = doc.span_bytes(kind_sp)
+    let m: [f64; 20] = [
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+    let vals: Vec<f64> = []
+    if doc.attr(nid, "values") is .Some(vsp) {
+        let i = vsp.start.to_u64()
+        let end = vsp.end.to_u64()
+        while i < end {
+            while i < end && (dom_is_ws(buf[i]) || buf[i] == ',') { i += 1 }
+            if i >= end { break }
+            let .Some((v, next)) = css_parse_f64_at(buf, i, end) else { break }
+            vals.push(v)
+            i = next
+        }
+    }
+    if std.bytes.eq_ignore_ascii_case(kind_b, 0, kind_b.len(), "saturate") {
+        let s = if vals.is_empty() { 1.0 } else { vals[0] }
+        m = [
+            0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+            0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+            0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ]
+    } else if std.bytes.eq_ignore_ascii_case(kind_b, 0, kind_b.len(), "huerotate") {
+        let deg = if vals.is_empty() { 0.0 } else { vals[0] }
+        let rad = deg * (std.f64.PI / 180.0)
+        let c = std.f64.cos(rad)
+        let s = std.f64.sin(rad)
+        m = [
+            0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0,
+            0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0,
+            0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ]
+    } else if std.bytes.eq_ignore_ascii_case(kind_b, 0, kind_b.len(), "luminancetoalpha") {
+        m = [
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.2125, 0.7154, 0.0721, 0.0, 0.0,
+        ]
+    } else if vals.len() >= 20 {
+        for k in 0..20 { m[k] = vals[k] }
+    }
+
+    let out = inp.clone()
+    if linear { filter_buf_srgb_to_linear(mut out.pixels) }
+    let n = out.pixels.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a_u = out.pixels[i + 3]
+        let af = a_u.to_f64() / 255.0
+        let rf = if a_u > 0u8 { filter_clamp01((out.pixels[i].to_f64() / 255.0) / af) } else { 0.0 }
+        let gf = if a_u > 0u8 { filter_clamp01((out.pixels[i + 1].to_f64() / 255.0) / af) } else { 0.0 }
+        let bf = if a_u > 0u8 { filter_clamp01((out.pixels[i + 2].to_f64() / 255.0) / af) } else { 0.0 }
+
+        let nr = filter_clamp01(m[0] * rf + m[1] * gf + m[2] * bf + m[3] * af + m[4])
+        let ng = filter_clamp01(m[5] * rf + m[6] * gf + m[7] * bf + m[8] * af + m[9])
+        let nb = filter_clamp01(m[10] * rf + m[11] * gf + m[12] * bf + m[13] * af + m[14])
+        let na = filter_clamp01(m[15] * rf + m[16] * gf + m[17] * bf + m[18] * af + m[19])
+
+        let au = (na * 255.0 + 0.5).to_u32()
+        let ru = (nr * na * 255.0 + 0.5).to_u32()
+        let gu = (ng * na * 255.0 + 0.5).to_u32()
+        let bu = (nb * na * 255.0 + 0.5).to_u32()
+        out.pixels[i] = (if ru > au { au } else { ru }).to_u8()
+        out.pixels[i + 1] = (if gu > au { au } else { gu }).to_u8()
+        out.pixels[i + 2] = (if bu > au { au } else { bu }).to_u8()
+        out.pixels[i + 3] = au.to_u8()
+        i += 4
+    }
+    if linear { filter_buf_linear_to_srgb(mut out.pixels) }
+    out
+}
+
+priv fn filter_blend(inp1: FilterSurface, inp2: FilterSurface, mode: BlendMode, linear: bool) -> FilterSurface {
+    let s1 = inp1.clone()
+    let s2 = inp2.clone()
+    if linear {
+        filter_buf_srgb_to_linear(mut s1.pixels)
+        filter_buf_srgb_to_linear(mut s2.pixels)
+    }
+    let out = filter_surface_new(s2.x, s2.y, s2.width, s2.height)
+    let n = out.pixels.len()
+    let d1 = s1.pixels.view_of()
+    let d2 = s2.pixels.view_of()
+    let ds = out.pixels.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p1 = std.bytes.load_u32_le(d1, i)
+        let p2 = std.bytes.load_u32_le(d2, i)
+        std.bytes.store_u32_le_slice(mut ds, i, blend_pixel(p2, p1, mode))
+        i += 4
+    }
+    if linear { filter_buf_linear_to_srgb(mut out.pixels) }
+    out
+}
+
+priv fn filter_parse_composite_op(doc: SvgDocument, nid: u32) -> CompositeOp {
+    let buf = doc.buf.view_of()
+    let .Some(sp) = doc.attr(nid, "operator") else { return .Over }
+    let tv = dom_trim_span(buf, sp)
+    let bs = doc.span_bytes(tv)
+    if std.bytes.eq_ignore_ascii_case(bs, 0, bs.len(), "in") { return .In }
+    if std.bytes.eq_ignore_ascii_case(bs, 0, bs.len(), "out") { return .Out }
+    if std.bytes.eq_ignore_ascii_case(bs, 0, bs.len(), "atop") { return .Atop }
+    if std.bytes.eq_ignore_ascii_case(bs, 0, bs.len(), "xor") { return .Xor }
+    if std.bytes.eq_ignore_ascii_case(bs, 0, bs.len(), "lighter") { return .Lighter }
+    if std.bytes.eq_ignore_ascii_case(bs, 0, bs.len(), "arithmetic") {
+        let k1 = if doc.attr(nid, "k1") is .Some(s) { parse_f64_or(buf, s, 0.0) } else { 0.0 }
+        let k2 = if doc.attr(nid, "k2") is .Some(s) { parse_f64_or(buf, s, 0.0) } else { 0.0 }
+        let k3 = if doc.attr(nid, "k3") is .Some(s) { parse_f64_or(buf, s, 0.0) } else { 0.0 }
+        let k4 = if doc.attr(nid, "k4") is .Some(s) { parse_f64_or(buf, s, 0.0) } else { 0.0 }
+        return .Arithmetic { k1, k2, k3, k4 }
+    }
+    .Over
+}
+
+priv fn filter_composite(inp1: FilterSurface, inp2: FilterSurface, op: CompositeOp, linear: bool) -> FilterSurface {
+    let s1 = inp1.clone()
+    let s2 = inp2.clone()
+    if linear {
+        filter_buf_srgb_to_linear(mut s1.pixels)
+        filter_buf_srgb_to_linear(mut s2.pixels)
+    }
+    let out = filter_surface_new(s2.x, s2.y, s2.width, s2.height)
+    let n = out.pixels.len()
+    let d1 = s1.pixels.view_of()
+    let d2 = s2.pixels.view_of()
+    let ds = out.pixels.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p1 = std.bytes.load_u32_le(d1, i)
+        let p2 = std.bytes.load_u32_le(d2, i)
+        std.bytes.store_u32_le_slice(mut ds, i, composite_pixel_op(p1, p2, op))
+        i += 4
+    }
+    if linear { filter_buf_linear_to_srgb(mut out.pixels) }
+    out
+}
+
+priv fn filter_merge(
+    doc: SvgDocument,
+    merge_nid: u32,
+    src_g: FilterSurface,
+    last_surf: Option<FilterSurface>,
+    results: Vec<NamedSurface>,
+    linear: bool,
+) -> FilterSurface {
+    let out = filter_surface_new(src_g.x, src_g.y, src_g.width, src_g.height)
+    let child = doc.nodes[merge_nid.to_u64()].first_child
+    while child != NODE_NONE {
+        let cn = doc.nodes[child.to_u64()]
+        if cn.tag is .FeMergeNode {
+            let layer = filter_get_input(doc, child, "in", src_g, last_surf, results)
+            if linear { filter_buf_srgb_to_linear(mut layer.pixels) }
+            let n = out.pixels.len()
+            let src_v = layer.pixels.view_of()
+            let dst_s = out.pixels.slice_mut(0, n)
+            let k: u64 = 0
+            while k + 4 <= n {
+                let sp = std.bytes.load_u32_le(src_v, k)
+                if sp != 0u32 {
+                    let dp = std.bytes.load_u32_le(dst_s, k)
+                    std.bytes.store_u32_le_slice(mut dst_s, k, composite_pixel_op(sp, dp, .Over))
+                }
+                k += 4
+            }
+        }
+        child = cn.next_sibling
+    }
+    if linear { filter_buf_linear_to_srgb(mut out.pixels) }
+    out
+}
+
+@inline
+priv fn filter_clamp01(v: f64) -> f64 {
+    if !(v >= 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@inline
+priv fn filter_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}

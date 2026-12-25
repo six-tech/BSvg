@@ -1,0 +1,356 @@
+/// SVG and `.svgz` byte sniffing, bounded gzip inflation, and browser-only static diagnostics.
+namespace bsvg
+
+/// Maximum bytes inflated when sniffing a gzip-compressed `.svgz` stream.
+pub const SNIFF_INFLATED: u64 = 4096
+
+/// Maximum uncompressed SVG document size in bytes (16 MiB).
+pub const MAX_BYTES: u64 = 16_777_216
+
+/// Category of browser-only SVG construct that static rasterization does not execute.
+@derive(Copy, std.Eq, std.Show)
+pub enum BrowserOnlyKind {
+    Animate
+    CssAnimation
+    ExternalImage
+    ForeignObject
+}
+
+/// One static warning emitted by `svg_browser_only` for features unsupported outside a browser.
+@derive(std.Eq, std.Show)
+pub struct BrowserOnlyWarning {
+    pub kind: BrowserOnlyKind
+    pub detail: str
+}
+
+/// Returns `true` if `bytes` is an uncompressed `.svg` or gzip-compressed `.svgz` document.
+/// Inspects content bytes only (never trusts file extensions or MIME types).
+pub fn sniff(bytes: [u8]) -> bool {
+    if bytes.len() >= 2 && bytes[0] == 0x1Fu8 && bytes[1] == 0x8Bu8 {
+        let head: Vec<u8> = Vec.with_capacity_u8(SNIFF_INFLATED)
+        let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: SNIFF_INFLATED })
+        let _ = dec.push_bounded(bytes, SNIFF_INFLATED, mut head) catch {
+            std.compress.gzip.Error.OutputTooLarge => (0u64, 0u64)
+            std.compress.gzip.Error.BadMagic
+            | std.compress.gzip.Error.Corrupt
+            | std.compress.gzip.Error.Truncated
+            | std.compress.gzip.Error.ChecksumMismatch => return false
+        }
+        if head.len() < SNIFF_INFLATED {
+            let _ = dec.finish_bounded(SNIFF_INFLATED - head.len(), mut head) catch {
+                std.compress.gzip.Error.OutputTooLarge => 0u64
+                std.compress.gzip.Error.BadMagic
+                | std.compress.gzip.Error.Corrupt
+                | std.compress.gzip.Error.Truncated
+                | std.compress.gzip.Error.ChecksumMismatch => return false
+            }
+        }
+        return sniff_text(head.view_of())
+    }
+    sniff_text(bytes)
+}
+
+/// Returns `true` if uncompressed `bytes` begins with an `<svg` root element after an optional
+/// UTF-8 BOM, ASCII whitespace, XML declarations, comments, and `<!DOCTYPE ... [...]>` subsets.
+pub fn sniff_text(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let pos: u64 = 0
+    if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        pos = 3
+    }
+    loop {
+        while pos < n && sniff_is_ascii_ws(bytes[pos]) {
+            pos += 1
+        }
+        if pos + 2 <= n && bytes[pos] == '<' && bytes[pos + 1] == '?' {
+            let .Some(next) = sniff_after(bytes, pos + 2, n, b"?>") else { return false }
+            pos = next
+        } else if pos + 4 <= n && bytes[pos] == '<' && bytes[pos + 1] == '!' && bytes[pos + 2] == '-' && bytes[pos + 3] == '-' {
+            let .Some(next) = sniff_after(bytes, pos + 4, n, b"-->") else { return false }
+            pos = next
+        } else if pos + 2 <= n && bytes[pos] == '<' && bytes[pos + 1] == '!' {
+            let .Some(next) = sniff_after_doctype(bytes, pos + 2, n) else { return false }
+            pos = next
+        } else {
+            break
+        }
+    }
+    if pos + 5 > n {
+        return false
+    }
+    if bytes[pos] != '<' || bytes[pos + 1] != 's' || bytes[pos + 2] != 'v' || bytes[pos + 3] != 'g' {
+        return false
+    }
+    let b4 = bytes[pos + 4]
+    b4 == ' ' || b4 == '\t' || b4 == '\r' || b4 == '\n' || b4 == '>' || b4 == '/'
+}
+
+/// Inflates a `.svgz` byte slice up to `MAX_BYTES`, failing `SvgError.TooLarge` on gzip bombs
+/// or `SvgError.Invalid` on malformed streams.
+pub fn inflate_svgz(bytes: [u8]) -> Vec<u8> fails { SvgError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(4096)
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_BYTES })
+    let _ = try {
+        let _ = dec.push_bounded(bytes, 0, mut out)?
+        let _ = dec.finish(mut out)?
+    } catch {
+        std.compress.gzip.Error.OutputTooLarge => fail .TooLarge
+        std.compress.gzip.Error.BadMagic => fail .Invalid { msg: "malformed gzip data" }
+        std.compress.gzip.Error.Corrupt => fail .Invalid { msg: "malformed gzip data" }
+        std.compress.gzip.Error.Truncated => fail .Invalid { msg: "malformed gzip data" }
+        std.compress.gzip.Error.ChecksumMismatch => fail .Invalid { msg: "malformed gzip data" }
+    }
+    if out.len() > MAX_BYTES {
+        fail .TooLarge
+    }
+    out
+}
+
+/// Decodes raw SVG or `.svgz` bytes into `out` (cleared first), enforcing `MAX_BYTES` and valid UTF-8.
+pub fn decode_svg_bytes_into(bytes: [u8], mut out: Vec<u8>) fails { SvgError } {
+    out.clear()
+    if bytes.len() >= 2 && bytes[0] == 0x1Fu8 && bytes[1] == 0x8Bu8 {
+        let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_BYTES })
+        let _ = try {
+            let _ = dec.push_bounded(bytes, 0, mut out)?
+            let _ = dec.finish(mut out)?
+        } catch {
+            std.compress.gzip.Error.OutputTooLarge => fail .TooLarge
+            std.compress.gzip.Error.BadMagic => fail .Invalid { msg: "malformed gzip data" }
+            std.compress.gzip.Error.Corrupt => fail .Invalid { msg: "malformed gzip data" }
+            std.compress.gzip.Error.Truncated => fail .Invalid { msg: "malformed gzip data" }
+            std.compress.gzip.Error.ChecksumMismatch => fail .Invalid { msg: "malformed gzip data" }
+        }
+        if out.len() > MAX_BYTES {
+            fail .TooLarge
+        }
+    } else {
+        if bytes.len() > MAX_BYTES {
+            fail .TooLarge
+        }
+        out.push_bytes(bytes)
+    }
+    if !out.view_of().is_valid_utf8() {
+        fail .Invalid { msg: "not UTF-8" }
+    }
+}
+
+/// Scans an SVG or `.svgz` document for browser-only constructs (`<animate*>`, `@keyframes` /
+/// CSS `animation`, external or disallowed `<image>`, and `<foreignObject>`).
+pub fn svg_browser_only(bytes: [u8]) -> Vec<BrowserOnlyWarning> {
+    let raw: Vec<u8> = []
+    let decoded = try { decode_svg_bytes_into(bytes, mut raw)?; true } catch {
+        SvgError.Invalid { .. }
+        | SvgError.TooLarge
+        | SvgError.TooMuchText
+        | SvgError.NoArea
+        | SvgError.NoPixels
+        | SvgError.OverBudget { .. }
+        | SvgError.TooManyNodes
+        | SvgError.Unsupported { .. } => false
+    }
+    if !decoded || raw.is_empty() {
+        return []
+    }
+    let data = raw.view_of()
+    let warnings: Vec<BrowserOnlyWarning> = []
+    let scanner = xml.Scanner.with_options(xml.Options { reject_duplicate_attrs: false })
+    scanner.push(data)
+    scanner.finish()
+    let in_style = false
+    let saw_css_anim = false
+    loop {
+        let step = scanner.next() ?? .Eof
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let local = token.local(buf)
+                        if sniff_is_animate_tag(local) {
+                            let tag_s = std.text.from_utf8_lossy(local)
+                            warnings.push(BrowserOnlyWarning {
+                                kind: .Animate,
+                                detail: "SMIL animation element <$tag_s> is browser-only",
+                            })
+                        } else if std.bytes.eq(local, b"foreignObject") {
+                            warnings.push(BrowserOnlyWarning {
+                                kind: .ForeignObject,
+                                detail: "<foreignObject> HTML embedding is browser-only",
+                            })
+                        } else if std.bytes.eq(local, b"image") {
+                            let it = token.attrs(buf)
+                            while it.next(buf) is .Some(a) {
+                                if std.bytes.eq(a.local(buf), b"href") {
+                                    let val = a.raw_value(buf)
+                                    if !sniff_is_allowed_inline_image_uri(val) {
+                                        warnings.push(BrowserOnlyWarning {
+                                            kind: .ExternalImage,
+                                            detail: "external or non-raster <image> href is not loaded",
+                                        })
+                                    }
+                                    break
+                                }
+                            }
+                        } else if std.bytes.eq(local, b"style") && token.kind is .StartTag {
+                            in_style = true
+                        }
+                        if !saw_css_anim {
+                            if token.attr(buf, "style") is .Some(st) {
+                                if sniff_has_css_animation(st.raw_value(buf)) {
+                                    saw_css_anim = true
+                                    warnings.push(BrowserOnlyWarning {
+                                        kind: .CssAnimation,
+                                        detail: "CSS animation/@keyframes is browser-only",
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        if std.bytes.eq(token.local(buf), b"style") {
+                            in_style = false
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if in_style && !saw_css_anim {
+                            if sniff_has_css_animation(token.content(buf)) {
+                                saw_css_anim = true
+                                warnings.push(BrowserOnlyWarning {
+                                    kind: .CssAnimation,
+                                    detail: "CSS animation/@keyframes is browser-only",
+                                })
+                            }
+                        }
+                    }
+                    .Comment | .Pi | .Declaration => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    warnings
+}
+
+@inline
+priv fn sniff_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8
+}
+
+priv fn sniff_after(bytes: [u8], from: u64, end: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 || from + nlen > end {
+        return .None
+    }
+    let i = from
+    let lim = end - nlen
+    while i <= lim {
+        if bytes[i] == needle[0] && std.bytes.eq(bytes[i..i + nlen], needle) {
+            return .Some(i + nlen)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Skips past a `<!DOCTYPE ...>` declaration, properly handling quoted strings,
+/// `[ ... ]` internal subsets, and comments/PIs nested inside the internal subset.
+priv fn sniff_after_doctype(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    let i = start
+    let subset = false
+    while i < end {
+        let b = bytes[i]
+        i += 1
+        if b == '"' || b == '\'' {
+            let found = false
+            while i < end {
+                if bytes[i] == b {
+                    i += 1
+                    found = true
+                    break
+                }
+                i += 1
+            }
+            if !found { return .None }
+        } else if b == '[' {
+            subset = true
+        } else if b == ']' {
+            subset = false
+        } else if b == '>' && !subset {
+            return .Some(i)
+        } else if b == '<' && subset {
+            if i + 3 <= end && bytes[i] == '!' && bytes[i + 1] == '-' && bytes[i + 2] == '-' {
+                let .Some(next) = sniff_after(bytes, i + 3, end, b"-->") else { return .None }
+                i = next
+            } else if i < end && bytes[i] == '?' {
+                let .Some(next) = sniff_after(bytes, i + 1, end, b"?>") else { return .None }
+                i = next
+            }
+        }
+    }
+    .None
+}
+
+priv fn sniff_is_animate_tag(local: [u8]) -> bool {
+    std.bytes.eq(local, b"animate")
+        || std.bytes.eq(local, b"animateTransform")
+        || std.bytes.eq(local, b"animateMotion")
+        || std.bytes.eq(local, b"animateColor")
+        || std.bytes.eq(local, b"set")
+}
+
+priv fn sniff_is_allowed_inline_image_uri(raw: [u8]) -> bool {
+    let s: u64 = 0
+    let e = raw.len()
+    while s < e && sniff_is_ascii_ws(raw[s]) { s += 1 }
+    if e - s < 12 { return false }
+    if !std.bytes.eq_ignore_ascii_case(raw, s, s + 5, "data:") { return false }
+    let m0 = s + 5
+    let m1 = m0
+    while m1 < e && raw[m1] != ';' && raw[m1] != ',' { m1 += 1 }
+    if m1 >= e { return false }
+    std.bytes.eq_ignore_ascii_case(raw, m0, m1, "image/png")
+        || std.bytes.eq_ignore_ascii_case(raw, m0, m1, "image/jpeg")
+        || std.bytes.eq_ignore_ascii_case(raw, m0, m1, "image/jpg")
+        || std.bytes.eq_ignore_ascii_case(raw, m0, m1, "image/gif")
+        || std.bytes.eq_ignore_ascii_case(raw, m0, m1, "image/webp")
+}
+
+priv fn sniff_contains_ascii_ci(hay: [u8], needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0 || hay.len() < nlen { return false }
+    let lim = hay.len() - nlen
+    let i: u64 = 0
+    while i <= lim {
+        if std.bytes.eq_ignore_ascii_case(hay, i, i + nlen, needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sniff_has_css_animation(text: [u8]) -> bool {
+    if sniff_contains_ascii_ci(text, "@keyframes") || sniff_contains_ascii_ci(text, "@-webkit-keyframes") {
+        return true
+    }
+    let n = text.len()
+    let i: u64 = 0
+    while i + 9 <= n {
+        if std.bytes.eq_ignore_ascii_case(text, i, i + 9, "animation") {
+            let prev_ok = i == 0 || !sniff_is_ident_char(text[i - 1])
+            let after = i + 9
+            let next_ok = after >= n || text[after] == ':' || text[after] == '-' || sniff_is_ascii_ws(text[after])
+            if prev_ok && next_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+@inline
+priv fn sniff_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}

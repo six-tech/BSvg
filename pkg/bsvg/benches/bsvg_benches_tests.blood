@@ -1,0 +1,36 @@
+/// Release benchmarks for BSvg sniffing, warm icon rasterization, and `to_drawing` vector export (`REQ-14`).
+namespace bsvg
+
+priv const BENCH_ICON_SVG: [u8; 182] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z\" fill=\"#000\"/></svg>"
+
+pub fn bench_sniff_svg(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if sniff(BENCH_ICON_SVG) { acc += 1 }
+    }
+    acc
+}
+
+pub fn bench_rasterize_icon_warm(mut b: std.perf.Bencher) -> u64 {
+    let ctx = SvgContext.new()
+    let pixels: Vec<u8> = Vec.with_capacity_u8(24 * 24 * 4)
+    let _ = try rasterize_into(mut ctx, BENCH_ICON_SVG, 24u32, .None, mut pixels)
+    let acc: u64 = 0
+    while b.step() {
+        if (try rasterize_into(mut ctx, BENCH_ICON_SVG, 24u32, .None, mut pixels)) is .Ok((w, h)) {
+            acc += w.to_u64() + h.to_u64()
+        }
+    }
+    acc
+}
+
+pub fn bench_to_drawing_icon(mut b: std.perf.Bencher) -> u64 {
+    let src = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z\" fill=\"currentColor\"/></svg>"
+    let acc: u64 = 0
+    while b.step() {
+        if (try to_drawing(src)) is .Ok(scene) {
+            acc += scene.ops.len()
+        }
+    }
+    acc
+}

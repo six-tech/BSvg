@@ -1,0 +1,177 @@
+/// Unit tests for retained DOM, intrinsic `size()`, dual ID tables, `check_text`,
+/// and pre-render `estimate_layer_pixels` DoS budgets (`REQ-11`).
+namespace bsvg
+
+priv fn dos_find_fixture(rel: str) -> str needs { std.sys.Fs } {
+    let p1 = "BSvg/pkg/bsvg/tests/fixtures/$rel"
+    if (std.sys.Fs.exists(p1) ?? false) { return p1 }
+    let p2 = "pkg/bsvg/tests/fixtures/$rel"
+    if (std.sys.Fs.exists(p2) ?? false) { return p2 }
+    "tests/fixtures/$rel"
+}
+
+priv fn dos_repeat_str(unit: str, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(unit.len() * count)
+    for _ in 0..count { b.push_str(unit) }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn dos_pixel(r: Raster, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let off = (y.to_u64() * r.width.to_u64() + x.to_u64()) * 4u64
+    (r.pixels[off], r.pixels[off + 1], r.pixels[off + 2], r.pixels[off + 3])
+}
+
+priv fn dos_is_transparent(r: Raster) -> bool {
+    for i in 0..r.pixels.len() {
+        if r.pixels[i] != 0u8 { return false }
+    }
+    true
+}
+
+test "intrinsic size handles units, viewBox completion, percentages, bbox fallback, and reported_size" {
+    let s1 = size(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><rect width=\"24\" height=\"24\"/></svg>")?
+    assert s1 == SvgSize { width: 24.0f32, height: 24.0f32 }
+
+    let s2 = size(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"30px\" height=\"1in\"><rect width=\"1\" height=\"1\"/></svg>")?
+    assert s2 == SvgSize { width: 30.0f32, height: 96.0f32 }
+
+    // One-sided aspect ratio completion from viewBox
+    let s3 = size(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" viewBox=\"0 0 32 64\"><rect width=\"32\" height=\"64\"/></svg>")?
+    assert s3 == SvgSize { width: 16.0f32, height: 32.0f32 }
+
+    let s4 = size(b"<svg xmlns=\"http://www.w3.org/2000/svg\" height=\"10\" viewBox=\"0 0 32 64\"><rect width=\"32\" height=\"64\"/></svg>")?
+    assert s4 == SvgSize { width: 5.0f32, height: 10.0f32 }
+
+    let s5 = size(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2em\" viewBox=\"0 0 32 64\"><rect width=\"32\" height=\"64\"/></svg>")?
+    assert s5 == SvgSize { width: 24.0f32, height: 48.0f32 }
+
+    let s6 = size(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"50%\" height=\"100%\" viewBox=\"0 0 24 12\"><rect width=\"1\" height=\"1\"/></svg>")?
+    assert s6 == SvgSize { width: 12.0f32, height: 12.0f32 }
+
+    // No viewBox -> drawn bbox fallback from (0, 0)
+    let s7 = size(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"2\" y=\"3\" width=\"20\" height=\"10\"/></svg>")?
+    assert s7 == SvgSize { width: 22.0f32, height: 13.0f32 }
+
+    assert reported_size(SvgSize { width: 10.5f32, height: 10.4f32 }) == (11i32, 10i32)
+    assert reported_size(SvgSize { width: 0.2f32, height: 3.0f32 }) == (1i32, 3i32)
+    assert reported_size(SvgSize { width: 1.0e30f32, height: 2.0f32 }) == (std.i32.MAX, 2i32)
+
+    let zero_area = try size(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"10\"/>")
+    assert zero_area == .Err(.NoArea)
+}
+
+test "DoS fixtures fail cleanly before pixel allocation" {
+    provide { std.sys.SystemFs } {
+        // 1. Exponential <use> bomb (billion laughs)
+        let use_bomb = std.sys.Fs.read(dos_find_fixture("dos/dos_billion_laughs_use.svg"))?
+        let r_use = try rasterize(use_bomb.view_of(), 64)
+        assert r_use == .Err(.TooManyNodes)
+
+        // 2. Huge filter region budget bomb (16000x16000) -> OverBudget before raster allocation!
+        let filter_bomb = std.sys.Fs.read(dos_find_fixture("dos/dos_huge_filter_budget.svg"))?
+        let r_filter = try rasterize_scaled(filter_bomb.view_of(), 1.0f32)
+        assert r_filter is .Err(.OverBudget { .. })
+
+        // 3. > 64 KiB text bomb -> TooMuchText
+        let text_bomb = std.sys.Fs.read(dos_find_fixture("dos/dos_excessive_text.svg"))?
+        let r_text = try rasterize(text_bomb.view_of(), 64)
+        assert r_text == .Err(.TooMuchText)
+
+        // 4. Disallowed data:image/svg+xml & external image resolve to nothing (transparent)
+        let svg_uri = std.sys.Fs.read(dos_find_fixture("dos/dos_svg_data_uri_image.svg"))?
+        let r_svg_uri = rasterize(svg_uri.view_of(), 32)?
+        assert dos_is_transparent(r_svg_uri)
+
+        let ext_img = std.sys.Fs.read(dos_find_fixture("dos/dos_external_image.svg"))?
+        let r_ext = rasterize(ext_img.view_of(), 32)?
+        assert dos_is_transparent(r_ext)
+    }
+}
+
+test "check_text enforces dual ID tables, tref, use fan-out, simplecss quirks, and inherit" {
+    // Duplicate clipPath ID: last-id-wins must catch the second OBB clipPath carrying text!
+    let t1000 = dos_repeat_str("a", 1000)
+    let rects100 = dos_repeat_str("<rect width=\"5\" height=\"5\" clip-path=\"url(#c)\"/>", 100)
+    let dup_clip = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><defs><clipPath id=\"c\"/><clipPath id=\"c\" clipPathUnits=\"objectBoundingBox\"><text x=\"0\" y=\"0.9\">$t1000</text></clipPath></defs>$rects100</svg>"
+    let r_dup = try size(dup_clip)
+    assert r_dup == .Err(.TooMuchText)
+
+    // <tref> expansion over 64 KiB
+    let trefs70 = dos_repeat_str("<text x=\"0\" y=\"9\"><tref href=\"#d\"/></text>", 70)
+    let tref_doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><defs><g id=\"d\">$t1000</g></defs>$trefs70</svg>"
+    assert (try size(tref_doc)) == .Err(.TooMuchText)
+
+    // simplecss inline quirks: `/**/clip-path` and `*clip-path`
+    let q1 = dos_repeat_str("<rect width=\"5\" height=\"5\" style=\"/**/clip-path:url(#c)\"/>", 100)
+    let q1_doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><defs><clipPath id=\"c\" clipPathUnits=\"objectBoundingBox\"><text x=\"0\" y=\"0.9\">$t1000</text></clipPath></defs>$q1</svg>"
+    assert (try size(q1_doc)) == .Err(.TooMuchText)
+
+    let q2 = dos_repeat_str("<rect width=\"5\" height=\"5\" style=\"*clip-path:url(#c)\"/>", 100)
+    let q2_doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><defs><clipPath id=\"c\" clipPathUnits=\"objectBoundingBox\"><text x=\"0\" y=\"0.9\">$t1000</text></clipPath></defs>$q2</svg>"
+    assert (try size(q2_doc)) == .Err(.TooMuchText)
+
+    // Inherited clip-path
+    let inh_rects = dos_repeat_str("<rect width=\"5\" height=\"5\" clip-path=\"inherit\"/>", 100)
+    let inh_doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><defs><clipPath id=\"c\" clipPathUnits=\"objectBoundingBox\"><text x=\"0\" y=\"0.9\">$t1000</text></clipPath></defs><g clip-path=\"url(#c)\">$inh_rects</g></svg>"
+    assert (try size(inh_doc)) == .Err(.TooMuchText)
+
+    // Text-free marker in stylesheet must NOT be falsely rejected
+    let l50 = dos_repeat_str("L1 1", 50)
+    let paths200 = dos_repeat_str("<path d=\"M0 0$l50\" stroke=\"black\"/>", 200)
+    let arrow_doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><style>path{marker-end:url(#a)}</style><defs><marker id=\"a\" markerWidth=\"4\" markerHeight=\"4\"><path d=\"M0 0L4 2L0 4z\"/></marker></defs>$paths200</svg>"
+    assert (try size(arrow_doc)) is .Ok(_)
+}
+
+test "header-only PNG bomb, nested opacity layers, and huge patterns fail OverBudget before allocation" {
+    // 20,000 x 20,000 header-only PNG bomb (400 megapixels > 67M layer budget)
+    let hdr_png: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x4Eu8, 0x20u8, // width = 20000
+        0x00u8, 0x00u8, 0x4Eu8, 0x20u8, // height = 20000
+        0x08u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let b64 = std.enc.base64_str(hdr_png.view_of(), .Standard)
+    let png_bomb = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><image width=\"10\" height=\"10\" href=\"data:image/png;base64,$b64\"/></svg>"
+    assert (try rasterize(png_bomb, 10)) is .Err(.OverBudget { .. })
+
+    // 40 nested opacity groups at 2048px canvas -> OverBudget
+    let opens = dos_repeat_str("<g opacity=\".9\">", 40)
+    let closes = dos_repeat_str("</g>", 40)
+    let layer_bomb = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"512\" height=\"512\">$opens<rect width=\"1e5\" height=\"1e5\"/>$closes</svg>"
+    assert (try rasterize(layer_bomb, 2048)) is .Err(.OverBudget { .. })
+    // Same document at tiny 16px size is cheap and succeeds!
+    let tiny = rasterize(layer_bomb, 16)?
+    assert tiny.width == 16 && tiny.height == 16
+
+    // Huge pattern tile -> OverBudget
+    let pat_bomb = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><defs><pattern id=\"p\" patternUnits=\"userSpaceOnUse\" width=\"1e5\" height=\"1e5\"><rect width=\"1\" height=\"1\"/></pattern></defs><rect width=\"10\" height=\"10\" fill=\"url(#p)\"/></svg>"
+    assert (try rasterize(pat_bomb, 100)) is .Err(.OverBudget { .. })
+}
+
+test "rasterize_with_color tints currentColor and respects explicit root color" {
+    let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\" viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\" fill=\"currentColor\"/></svg>"
+    let red = Rgba8 { r: 255u8, g: 0u8, b: 0u8, a: 255u8 }
+    let blue = Rgba8 { r: 0u8, g: 0u8, b: 255u8, a: 255u8 }
+
+    let r_def = rasterize(doc, 20)?
+    assert dos_pixel(r_def, 10, 5) == (0u8, 0u8, 0u8, 255u8)
+
+    let r_red = rasterize_with_color(doc, 20, .Some(red))?
+    let r_blue = rasterize_with_color(doc, 20, .Some(blue))?
+    assert dos_pixel(r_red, 10, 5) == (255u8, 0u8, 0u8, 255u8)
+    assert dos_pixel(r_blue, 10, 5) == (0u8, 0u8, 255u8, 255u8)
+
+    // Explicit color on root <svg> takes precedence over injected current_color
+    let explicit = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\" color=\"#00ff00\"><rect width=\"10\" height=\"10\" fill=\"currentColor\"/></svg>"
+    let r_exp = rasterize_scaled_with_color(explicit, 1.0f32, .Some(red))?
+    assert dos_pixel(r_exp, 5, 5) == (0u8, 255u8, 0u8, 255u8)
+
+    // Covering & oversampled sizing
+    let logo = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"24\" viewBox=\"0 0 96 48\"><rect width=\"48\" height=\"48\" fill=\"#f00\"/></svg>"
+    let cov = rasterize_covering(logo, 96)?
+    assert cov.width == 192 && cov.height == 96
+    let ovs = rasterize_oversampled("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><rect width=\"24\" height=\"24\"/></svg>")?
+    assert ovs.width == 96 && ovs.height == 96
+}

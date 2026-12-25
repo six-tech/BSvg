@@ -1,0 +1,26 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proof for repeated icon renders reusing `SvgContext` (`REQ-13`).
+namespace bsvg
+
+priv const BUDGET_ICON_SVG: [u8; 182] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z\" fill=\"#000\"/></svg>"
+
+@budget(max_heap_allocs: 0)
+priv fn budget_render_icon_once(mut ctx: SvgContext, mut pixels: Vec<u8>) -> (u32, u32) fails { SvgError } {
+    rasterize_into(mut ctx, BUDGET_ICON_SVG, 24u32, .None, mut pixels)?
+}
+
+test "repeated icon render reusing SvgContext allocates zero heap bytes" {
+    let ctx = SvgContext.new()
+    let pixels: Vec<u8> = Vec.with_capacity_u8(24 * 24 * 4)
+    // Warm up scratch buffers once
+    let (w0, h0) = rasterize_into(mut ctx, BUDGET_ICON_SVG, 24u32, .None, mut pixels)?
+    assert w0 == 24u32 && h0 == 24u32
+
+    // Subsequent repeated renders must perform ZERO heap allocations!
+    for _ in 0..5 {
+        let (w, h) = budget_render_icon_once(mut ctx, mut pixels)?
+        assert w == 24u32 && h == 24u32
+    }
+    // Verify center pixel of star is opaque black
+    let mid = (12u64 * 24u64 + 12u64) * 4u64
+    assert pixels[mid + 3] == 255u8
+}

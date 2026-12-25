@@ -1,0 +1,273 @@
+/// SVG `<text>` and `<tspan>` layout and shaping via `BFont` (`bfont` + `bfont_shape`),
+/// lowering positioned glyph runs directly into `PathBuf` vector outlines.
+namespace bsvg
+
+/// SVG `text-anchor` alignment.
+@derive(Copy, std.Eq, std.Show)
+pub enum TextAnchor {
+    Start
+    Middle
+    End
+}
+
+/// One styled text span collected inside a `<text>` element.
+pub struct TextSpanRun {
+    pub text: str
+    pub families: Vec<str>
+    pub font_size: f64
+    pub font_weight: u16
+    pub font_style: bfont.FontStyle
+    pub anchor: TextAnchor
+    pub has_x: bool
+    pub x: f64
+    pub has_y: bool
+    pub y: f64
+    pub dx: f64
+    pub dy: f64
+    pub fill: Option<Rgba8>
+    pub fill_opacity: f64
+    pub stroke: Option<Rgba8>
+    pub stroke_width: f64
+    pub stroke_opacity: f64
+    pub opacity: f64
+}
+
+/// Positioned vector glyph outline emitted for one styled span.
+pub struct ShapedSpanOutline {
+    pub path: PathBuf
+    pub fill: Option<Rgba8>
+    pub fill_opacity: f64
+    pub stroke: Option<Rgba8>
+    pub stroke_width: f64
+    pub stroke_opacity: f64
+    pub opacity: f64
+}
+
+/// Parses a CSS/SVG comma-separated `font-family` list into clean family names.
+pub fn parse_font_families(data: [u8], span: ByteSpan) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = span.start.to_u64()
+    let end = span.end.to_u64()
+    if end > data.len() { end = data.len() }
+    while i < end {
+        let comma = std.bytes.find_byte(data, i, end, ',')
+        let part = dom_trim_span(data, ByteSpan { start: i.to_u32(), end: comma.to_u32() })
+        let ps = part.start.to_u64()
+        let pe = part.end.to_u64()
+        if pe - ps >= 2 && ((data[ps] == '"' && data[pe - 1] == '"') || (data[ps] == '\'' && data[pe - 1] == '\'')) {
+            ps += 1
+            pe -= 1
+        }
+        if pe > ps {
+            out.push(dom_span_to_str(data, ByteSpan { start: ps.to_u32(), end: pe.to_u32() }))
+        }
+        i = if comma < end { comma + 1 } else { end }
+    }
+    out
+}
+
+/// Parses `font-weight` (`normal`, `bold`, or numeric `100..900`).
+pub fn parse_font_weight(data: [u8], span: ByteSpan, fallback: u16) -> u16 {
+    let s = dom_trim_span(data, span)
+    if s.is_empty() { return fallback }
+    let sl = data[s.start.to_u64()..s.end.to_u64()]
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "normal") { return 400u16 }
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "bold") { return 700u16 }
+    let v = parse_f64_or(data, s, fallback.to_f64())
+    if v >= 1.0 && v <= 1000.0 { v.to_u16() } else { fallback }
+}
+
+/// Parses `font-style` (`normal`, `italic`, `oblique`).
+pub fn parse_font_style(data: [u8], span: ByteSpan, fallback: bfont.FontStyle) -> bfont.FontStyle {
+    let s = dom_trim_span(data, span)
+    if s.is_empty() { return fallback }
+    let sl = data[s.start.to_u64()..s.end.to_u64()]
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "italic") { return .Italic }
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "oblique") { return .Oblique }
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "normal") { return .Normal }
+    fallback
+}
+
+/// Parses `text-anchor` (`start`, `middle`, `end`).
+pub fn parse_text_anchor(data: [u8], span: ByteSpan, fallback: TextAnchor) -> TextAnchor {
+    let s = dom_trim_span(data, span)
+    if s.is_empty() { return fallback }
+    let sl = data[s.start.to_u64()..s.end.to_u64()]
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "middle") { return .Middle }
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "end") { return .End }
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "start") { return .Start }
+    fallback
+}
+
+/// Collapses XML/SVG default whitespace in `raw`: turns `\r`/`\n`/`\t` into `' '` and
+/// collapses runs of spaces into one space.
+pub fn normalize_svg_text(raw: [u8], mut prev_was_space: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '\r' || b == '\n' {
+            // SVG 1.1 default xml:space strips newlines, or treats tabs/spaces as single space.
+            continue
+        }
+        if b == ' ' || b == '\t' {
+            if !prev_was_space {
+                out.push_byte(' ')
+                prev_was_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_was_space = false
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Shapes a `<text>` element's collected `spans` using `fonts` into positioned `PathBuf` outlines.
+pub fn layout_text_spans(
+    spans: Vec<TextSpanRun>,
+    fonts: bfont.FontDatabase,
+    mut shaped_buf: Vec<bfont_shape.ShapedGlyph>,
+    mut glyph_ops: Vec<bfont.PathOp>,
+) -> Vec<ShapedSpanOutline> {
+    let results: Vec<ShapedSpanOutline> = []
+    if spans.is_empty() { return results }
+
+    // Group spans into chunks (a new chunk starts whenever a span specifies an explicit `x` or `y`).
+    // First pass: shape each span and record its total advance & per-glyph outlines.
+    let pen_x = 0.0
+    let pen_y = 0.0
+    let chunk_start: u64 = 0
+    while chunk_start < spans.len() {
+        let chunk_end = chunk_start + 1
+        while chunk_end < spans.len() && !spans[chunk_end].has_x && !spans[chunk_end].has_y {
+            chunk_end += 1
+        }
+        let first = spans[chunk_start]
+        if first.has_x { pen_x = first.x }
+        if first.has_y { pen_y = first.y }
+        let chunk_anchor = first.anchor
+
+        // Measure total chunk advance (including `dx` offsets inside the chunk) in `f32` (matching `usvg`).
+        let chunk_adv = 0.0f32
+        for si in chunk_start..chunk_end {
+            let sp = spans[si]
+            chunk_adv += sp.dx.to_f32()
+            if sp.text.is_empty() { continue }
+            let .Some(face_id) = fonts.resolve_or_first(sp.families.view_of(), sp.font_weight, sp.font_style) else { continue }
+            let .Some(meta) = fonts.metadata(face_id) else { continue }
+            let upem = if meta.units_per_em > 0u16 { meta.units_per_em.to_f32() } else { 1000.0f32 }
+            let scale = sp.font_size.to_f32() / upem
+            shaped_buf.clear()
+            let ok = try {
+                fonts.shape_text_into(face_id, sp.text, bfont_shape.default_config(), mut shaped_buf)?
+                true
+            } catch {
+                bfont.FontError.InvalidFormat { .. }
+                | bfont.FontError.TableOverflow { .. }
+                | bfont.FontError.RatioExceeded { .. }
+                | bfont.FontError.DecompressFailed { .. }
+                | bfont.FontError.InvalidFaceIndex { .. }
+                | bfont.FontError.MissingTable { .. }
+                | bfont.FontError.InvalidGlyph { .. } => false
+            }
+            if ok {
+                for gi in 0..shaped_buf.len() {
+                    chunk_adv += shaped_buf[gi].x_advance.to_f32() * scale
+                }
+            }
+        }
+
+        let cur_x = match chunk_anchor {
+            .Start => pen_x.to_f32()
+            .Middle => pen_x.to_f32() - chunk_adv * 0.5f32
+            .End => pen_x.to_f32() - chunk_adv
+        }
+        let cur_y = pen_y.to_f32()
+
+        // Second pass: emit positioned glyph outlines for each span in the chunk (f32 math matching `usvg`).
+        for si in chunk_start..chunk_end {
+            let sp = spans[si]
+            cur_x += sp.dx.to_f32()
+            cur_y += sp.dy.to_f32()
+            if sp.text.is_empty() { continue }
+            let .Some(face_id) = fonts.resolve_or_first(sp.families.view_of(), sp.font_weight, sp.font_style) else { continue }
+            let .Some(meta) = fonts.metadata(face_id) else { continue }
+            let upem = if meta.units_per_em > 0u16 { meta.units_per_em.to_f32() } else { 1000.0f32 }
+            let scale = sp.font_size.to_f32() / upem
+            shaped_buf.clear()
+            let ok = try {
+                fonts.shape_text_into(face_id, sp.text, bfont_shape.default_config(), mut shaped_buf)?
+                true
+            } catch {
+                bfont.FontError.InvalidFormat { .. }
+                | bfont.FontError.TableOverflow { .. }
+                | bfont.FontError.RatioExceeded { .. }
+                | bfont.FontError.DecompressFailed { .. }
+                | bfont.FontError.InvalidFaceIndex { .. }
+                | bfont.FontError.MissingTable { .. }
+                | bfont.FontError.InvalidGlyph { .. } => false
+            }
+            if !ok { continue }
+            let pbuf = path_buf_new(64)
+            let .Some(face_view) = fonts.face(face_id) else { continue }
+            for gi in 0..shaped_buf.len() {
+                let g = shaped_buf[gi]
+                let gx_base = cur_x + g.x_offset.to_f32() * scale
+                let gy_base = cur_y - g.y_offset.to_f32() * scale
+                glyph_ops.clear()
+                let extracted = try {
+                    let _ = bfont.extract_glyph_outline_into(face_view, bfont.GlyphId { id: g.glyph_id.to_u16() }, mut glyph_ops)?
+                    true
+                } catch {
+                    bfont.FontError.InvalidFormat { .. }
+                    | bfont.FontError.TableOverflow { .. }
+                    | bfont.FontError.RatioExceeded { .. }
+                    | bfont.FontError.DecompressFailed { .. }
+                    | bfont.FontError.InvalidFaceIndex { .. }
+                    | bfont.FontError.MissingTable { .. }
+                    | bfont.FontError.InvalidGlyph { .. } => false
+                }
+                if extracted {
+                    for oi in 0..glyph_ops.len() {
+                        match glyph_ops[oi] {
+                            .MoveTo { x, y } => pbuf.move_to((gx_base + x * scale).to_f64(), (gy_base - y * scale).to_f64())
+                            .LineTo { x, y } => pbuf.line_to((gx_base + x * scale).to_f64(), (gy_base - y * scale).to_f64())
+                            .QuadTo { cx, cy, x, y } => pbuf.quad_to(
+                                (gx_base + cx * scale).to_f64(),
+                                (gy_base - cy * scale).to_f64(),
+                                (gx_base + x * scale).to_f64(),
+                                (gy_base - y * scale).to_f64(),
+                            )
+                            .CubicTo { c1x, c1y, c2x, c2y, x, y } => pbuf.cubic_to(
+                                (gx_base + c1x * scale).to_f64(),
+                                (gy_base - c1y * scale).to_f64(),
+                                (gx_base + c2x * scale).to_f64(),
+                                (gy_base - c2y * scale).to_f64(),
+                                (gx_base + x * scale).to_f64(),
+                                (gy_base - y * scale).to_f64(),
+                            )
+                            .Close => pbuf.close()
+                        }
+                    }
+                }
+                cur_x += g.x_advance.to_f32() * scale
+                cur_y -= g.y_advance.to_f32() * scale
+            }
+            if !pbuf.is_empty() {
+                results.push(ShapedSpanOutline {
+                    path: move pbuf,
+                    fill: sp.fill,
+                    fill_opacity: sp.fill_opacity,
+                    stroke: sp.stroke,
+                    stroke_width: sp.stroke_width,
+                    stroke_opacity: sp.stroke_opacity,
+                    opacity: sp.opacity,
+                })
+            }
+        }
+        pen_x = cur_x.to_f64()
+        pen_y = cur_y.to_f64()
+        chunk_start = chunk_end
+    }
+    results
+}

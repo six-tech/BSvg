@@ -1,0 +1,1434 @@
+/// Pre-parse text/node expansion DoS guard (`check_text`) and pre-render layer pixel
+/// budget estimator (`estimate_layer_pixels`), plus raster sizing clamps.
+namespace bsvg
+
+/// Maximum expanded `<text>` characters allowed in a single SVG document (64 KiB).
+pub const MAX_TEXT_CHARS: u64 = 65_536
+
+/// Maximum XML and `<use>`/resource nesting depth.
+pub const MAX_DEPTH: u32 = 1024
+
+/// Maximum node visits across tree expansion or layer estimation.
+pub const MAX_VISITS: u32 = 1_000_000
+
+/// Maximum raster side length in pixels.
+pub const MAX_SIDE: u32 = 8192
+
+/// Maximum total pixels in a single raster (16 MiP = 64 MiB RGBA8).
+pub const MAX_PIXELS: u32 = 16_777_216
+
+/// Maximum concurrent offscreen layer pixels allowed (64 MiP = 256 MiB RGBA8).
+pub const MAX_LAYER_PIXELS: u32 = 67_108_864
+
+/// Oversampling factor for `rasterize_oversampled`.
+pub const OVERSAMPLE: u32 = 4
+
+/// Maximum side length for `rasterize_oversampled`.
+pub const MAX_OVERSAMPLED_SIDE: u32 = 2048
+
+/// Computes target raster dimensions `(width, height)` for `sz` with longest side `longest`,
+/// clamped by `max_side` and `MAX_PIXELS`.
+pub fn raster_size(sz: SvgSize, longest: f32, max_side: u32) -> (u32, u32) fails { SvgError } {
+    if longest.is_nan() || longest <= 0.0f32 {
+        fail .NoPixels
+    }
+    let w = sz.width.to_f64()
+    let h = sz.height.to_f64()
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        fail .NoArea
+    }
+    let max_sf = max_side.to_f64()
+    let lf = dos_clamp_f64(longest.to_f64(), 1.0, max_sf)
+    let max_dim = if w > h { w } else { h }
+    let scale = lf / max_dim
+    let rw = dos_clamp_side(std.f64.round(w * scale), max_sf)
+    let rh = dos_clamp_side(std.f64.round(h * scale), max_sf)
+    if rw.to_u64() * rh.to_u64() <= MAX_PIXELS.to_u64() {
+        return (rw, rh)
+    }
+    let ratio = MAX_PIXELS.to_f64() / (w * h * scale * scale)
+    let adj = std.f64.sqrt(ratio)
+    let scale2 = scale * (if adj < 1.0 { adj } else { 1.0 })
+    (
+        dos_clamp_side(std.f64.floor(w * scale2), max_sf),
+        dos_clamp_side(std.f64.floor(h * scale2), max_sf),
+    )
+}
+
+@inline
+priv fn dos_clamp_side(v: f64, max_sf: f64) -> u32 {
+    if !(v >= 1.0) { 1u32 } else if v >= max_sf { max_sf.to_u32() } else { v.to_u32() }
+}
+
+@inline
+priv fn dos_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}
+
+// ============================================================================
+// Part 1: `check_text` pre-parse text / `<use>` / `<tref>` / resource DoS gate
+// ============================================================================
+
+@derive(Copy, std.Eq)
+priv struct Expansion {
+    chars: u64
+    nodes: u64
+    shapes: u64
+    vertices: u64
+    has_text: bool
+}
+
+priv fn expansion_zero() -> Expansion {
+    Expansion { chars: 0u64, nodes: 0u64, shapes: 0u64, vertices: 0u64, has_text: false }
+}
+
+@derive(Copy, std.Eq)
+priv struct MarkerTarget {
+    shapes: u64
+    vertices: u64
+}
+
+priv fn expansion_add(mut dst: Expansion, other: Expansion) fails { SvgError } {
+    dst.chars = dst.chars.saturating_add(other.chars)
+    if dst.chars > MAX_TEXT_CHARS {
+        fail .TooMuchText
+    }
+    dst.nodes = dst.nodes.saturating_add(other.nodes)
+    if dst.nodes > MAX_VISITS.to_u64() {
+        fail .TooManyNodes
+    }
+    dst.shapes = dst.shapes.saturating_add(other.shapes)
+    dst.vertices = dst.vertices.saturating_add(other.vertices)
+    if other.has_text { dst.has_text = true }
+}
+
+priv fn expansion_scaled(e: Expansion, mult: u64) -> Expansion fails { SvgError } {
+    if mult <= 1u64 { return e }
+    if e.chars == 0u64 { return expansion_zero() }
+    let chars = e.chars.saturating_mul(mult)
+    if chars > MAX_TEXT_CHARS {
+        fail .TooMuchText
+    }
+    let nodes = e.nodes.saturating_mul(mult)
+    if nodes > MAX_VISITS.to_u64() {
+        fail .TooManyNodes
+    }
+    Expansion {
+        chars,
+        nodes,
+        shapes: e.shapes.saturating_mul(mult),
+        vertices: e.vertices.saturating_mul(mult),
+        has_text: e.has_text,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum DosResourceKind {
+    ClipPath
+    Mask
+    Pattern
+    Marker
+    Filter
+}
+
+priv fn dos_resource_kind_of_tag(tag: SvgTag) -> Option<DosResourceKind> {
+    match tag {
+        .ClipPath => .Some(.ClipPath)
+        .Mask => .Some(.Mask)
+        .Pattern => .Some(.Pattern)
+        .Marker => .Some(.Marker)
+        .Filter => .Some(.Filter)
+        _ => .None
+    }
+}
+
+priv fn dos_resource_kind_of_prop(name: [u8]) -> Option<DosResourceKind> {
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "clip-path") { return .Some(.ClipPath) }
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "mask") { return .Some(.Mask) }
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "filter") { return .Some(.Filter) }
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "fill")
+        || std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "stroke")
+    {
+        return .Some(.Pattern)
+    }
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "marker-start")
+        || std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "marker-mid")
+        || std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "marker-end")
+    {
+        return .Some(.Marker)
+    }
+    .None
+}
+
+priv fn dos_resource_is_cached(doc: SvgDocument, kind: DosResourceKind, nid: u32) -> bool {
+    let buf = doc.buf.view_of()
+    match kind {
+        .ClipPath => {
+            if doc.attr(nid, "clipPathUnits") is .Some(sp) {
+                !std.bytes.eq(doc.span_bytes(dom_trim_span(buf, sp)), b"objectBoundingBox")
+            } else {
+                true
+            }
+        }
+        .Mask => {
+            let mu_user = if doc.attr(nid, "maskUnits") is .Some(sp) {
+                std.bytes.eq(doc.span_bytes(dom_trim_span(buf, sp)), b"userSpaceOnUse")
+            } else {
+                false
+            }
+            let mcu_obb = if doc.attr(nid, "maskContentUnits") is .Some(sp) {
+                std.bytes.eq(doc.span_bytes(dom_trim_span(buf, sp)), b"objectBoundingBox")
+            } else {
+                false
+            }
+            mu_user && !mcu_obb
+        }
+        .Filter => {
+            let fu_user = if doc.attr(nid, "filterUnits") is .Some(sp) {
+                std.bytes.eq(doc.span_bytes(dom_trim_span(buf, sp)), b"userSpaceOnUse")
+            } else {
+                false
+            }
+            let pu_obb = if doc.attr(nid, "primitiveUnits") is .Some(sp) {
+                std.bytes.eq(doc.span_bytes(dom_trim_span(buf, sp)), b"objectBoundingBox")
+            } else {
+                false
+            }
+            fu_user && !pu_obb
+        }
+        .Pattern => true
+        .Marker => false
+    }
+}
+
+priv struct TextScan {
+    memo_out: std.SecureMap<u64, Expansion>
+    link_memo: std.SecureMap<u64, Expansion>
+    text_memo: std.SecureMap<u32, u64>
+    resource_memo: std.SecureMap<u32, Expansion>
+    counted: std.SecureMap<u32, u8>
+    visits: u32
+    visiting: Vec<u32>
+    style_decls: Vec<CssDecl>
+    iris_scratch: Vec<ByteSpan>
+}
+
+priv fn text_scan_new() -> TextScan {
+    let key = bsvg_sip_key()
+    TextScan {
+        memo_out: std.SecureMap.with_key<u64, Expansion>(key),
+        link_memo: std.SecureMap.with_key<u64, Expansion>(key),
+        text_memo: std.SecureMap.with_key<u32, u64>(key),
+        resource_memo: std.SecureMap.with_key<u32, Expansion>(key),
+        counted: std.SecureMap.with_key<u32, u8>(key),
+        visits: 0u32,
+        visiting: Vec.with_capacity<u32>(16),
+        style_decls: Vec.with_capacity<CssDecl>(8),
+        iris_scratch: Vec.with_capacity<ByteSpan>(4),
+    }
+}
+
+@inline
+priv fn memo_key(nid: u32, in_text: bool) -> u64 {
+    (nid.to_u64() << 1u64) | (if in_text { 1u64 } else { 0u64 })
+}
+
+priv fn visiting_contains(v: Vec<u32>, nid: u32) -> bool {
+    for i in 0..v.len() {
+        if v[i] == nid { return true }
+    }
+    false
+}
+
+/// Enforces `MAX_TEXT_CHARS`, `MAX_DEPTH`, and `MAX_VISITS` across `<use>`, `<tref>`,
+/// `<feImage>`, resource references (`clip-path`/`mask`/`filter`/`pattern`/`marker-*`),
+/// inline `style="..."` (`simplecss` quirks), `inherit`, and `<style>` stylesheets.
+/// Returns `true` if the document lays out any `<text>`/`<tref>` content.
+pub fn check_text(doc: SvgDocument) -> bool fails { SvgError } {
+    if doc.root == NODE_NONE { return false }
+    // Zero-allocation fast path for simple icons without IDs or `<style>` blocks.
+    if !doc.has_ids && !doc.has_style_tags {
+        return check_text_fast(doc, doc.root, false, 0u32)?
+    }
+    let scan = text_scan_new()
+    let total = check_expand(doc, mut scan, doc.root, false, false, 0u32)?
+    check_stylesheet_refs(doc, mut scan, mut total)?
+    total.has_text
+}
+
+priv fn check_text_fast(doc: SvgDocument, nid: u32, in_text: bool, depth: u32) -> bool fails { SvgError } {
+    let visits: u32 = 0u32
+    let chars: u64 = 0u64
+    let has_text = false
+    check_text_fast_walk(doc, nid, in_text, depth, mut visits, mut chars, mut has_text)?
+    has_text
+}
+
+priv fn check_text_fast_walk(
+    doc: SvgDocument,
+    nid: u32,
+    in_text: bool,
+    depth: u32,
+    mut visits: u32,
+    mut chars: u64,
+    mut has_text: bool,
+) fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let node = doc.nodes[nid.to_u64()]
+    if node.tag is .TextNode {
+        if in_text {
+            let n = count_utf8_chars(doc.span_bytes(node.text_span()))
+            chars = chars.saturating_add(n)
+            if chars > MAX_TEXT_CHARS { fail .TooMuchText }
+            has_text = true
+        }
+        return
+    }
+    visits = visits.saturating_add(1u32)
+    if visits > MAX_VISITS { fail .TooManyNodes }
+    if is_non_rendered_tag(node.tag) || node.tag is .Symbol { return }
+    let child_in_text = in_text || (node.tag is .Text)
+    if node.tag is .Text { has_text = true }
+    let child = node.first_child
+    while child != NODE_NONE {
+        check_text_fast_walk(doc, child, child_in_text, depth + 1u32, mut visits, mut chars, mut has_text)?
+        child = doc.nodes[child.to_u64()].next_sibling
+    }
+}
+
+priv fn count_utf8_chars(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..bytes.len() {
+        // Count non-continuation UTF-8 bytes.
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn check_expand_ref(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    id_span: ByteSpan,
+    in_text: bool,
+    depth: u32,
+    use_last: bool,
+) -> Expansion fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let id_str = dom_span_to_str(doc.buf.view_of(), id_span)
+    let target_opt = if use_last { doc.lookup_last_id(id_str) } else { doc.lookup_first_id(id_str) }
+    let .Some(target_id) = target_opt else { return expansion_zero() }
+    if visiting_contains(scan.visiting, target_id) {
+        return expansion_zero()
+    }
+    let mk = memo_key(target_id, in_text)
+    if use_last {
+        if (try scan.link_memo.get(mk)).ok() is .Some(cached) { return cached }
+    } else {
+        if (try scan.memo_out.get(mk)).ok() is .Some(cached) { return cached }
+    }
+    scan.visiting.push(target_id)
+    let res: Result<Expansion, SvgError> = try {
+        .Ok(check_expand(doc, mut scan, target_id, in_text, true, depth)?)
+    } catch {
+        e => .Err(e)
+    }
+    scan.visiting.truncate(scan.visiting.len() - 1)
+    let exp = res?
+    if use_last {
+        scan.link_memo.insert(mk, exp)
+    } else {
+        scan.memo_out.insert(mk, exp)
+    }
+    exp
+}
+
+priv fn check_expand(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    nid: u32,
+    in_text: bool,
+    expanded: bool,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let node = doc.nodes[nid.to_u64()]
+    if node.tag is .TextNode {
+        if !in_text { return expansion_zero() }
+        let chars = count_utf8_chars(doc.span_bytes(node.text_span()))
+        if chars > MAX_TEXT_CHARS { fail .TooMuchText }
+        return Expansion { chars, nodes: 0u64, shapes: 0u64, vertices: 0u64, has_text: true }
+    }
+    scan.visits = scan.visits.saturating_add(1u32)
+    if scan.visits > MAX_VISITS { fail .TooManyNodes }
+    if is_non_rendered_tag(node.tag) { return expansion_zero() }
+    if node.tag is .Symbol && !expanded { return expansion_zero() }
+    match node.tag {
+        .Text => check_expand_text(doc, mut scan, nid, depth)?
+        .Tref => check_expand_tref(doc, mut scan, nid, depth)?
+        .Use => check_expand_use(doc, mut scan, nid, in_text, depth)?
+        _ => check_expand_children(doc, mut scan, nid, in_text, depth)?
+    }
+}
+
+priv fn check_expand_text(doc: SvgDocument, mut scan: TextScan, nid: u32, depth: u32) -> Expansion fails { SvgError } {
+    let out = Expansion { chars: 0u64, nodes: 1u64, shapes: 0u64, vertices: 0u64, has_text: true }
+    let child = doc.nodes[nid.to_u64()].first_child
+    while child != NODE_NONE {
+        let sub = check_expand(doc, mut scan, child, true, false, depth + 1u32)?
+        expansion_add(mut out, sub)?
+        child = doc.nodes[child.to_u64()].next_sibling
+    }
+    let refs = check_references(doc, mut scan, nid, MarkerTarget { shapes: 0u64, vertices: 0u64 }, depth)?
+    expansion_add(mut out, refs)?
+    out
+}
+
+priv fn check_expand_tref(doc: SvgDocument, mut scan: TextScan, nid: u32, depth: u32) -> Expansion fails { SvgError } {
+    let .Some(hsp) = doc.href_attr(nid) else { return expansion_zero() }
+    let .Some(id_sp) = dom_parse_iri(doc.buf.view_of(), hsp) else { return expansion_zero() }
+    let chars = check_tref_chars(doc, mut scan, id_sp)?
+    let out = Expansion { chars, nodes: 1u64, shapes: 0u64, vertices: 0u64, has_text: chars > 0u64 }
+    let refs = check_references(doc, mut scan, nid, MarkerTarget { shapes: 0u64, vertices: 0u64 }, depth)?
+    expansion_add(mut out, refs)?
+    out
+}
+
+priv fn check_tref_chars(doc: SvgDocument, mut scan: TextScan, id_sp: ByteSpan) -> u64 fails { SvgError } {
+    let id_str = dom_span_to_str(doc.buf.view_of(), id_sp)
+    let .Some(target_id) = doc.lookup_first_id(id_str) else { return 0u64 }
+    if (try scan.text_memo.get(target_id)).ok() is .Some(cached) { return cached }
+    let total: u64 = 0
+    check_sum_descendant_text(doc, target_id, 0u32, mut total)?
+    scan.text_memo.insert(target_id, total)
+    total
+}
+
+priv fn check_sum_descendant_text(doc: SvgDocument, nid: u32, depth: u32, mut total: u64) fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let node = doc.nodes[nid.to_u64()]
+    if node.tag is .TextNode {
+        total = total.saturating_add(count_utf8_chars(doc.span_bytes(node.text_span())))
+        if total > MAX_TEXT_CHARS { fail .TooMuchText }
+        return
+    }
+    let child = node.first_child
+    while child != NODE_NONE {
+        check_sum_descendant_text(doc, child, depth + 1u32, mut total)?
+        child = doc.nodes[child.to_u64()].next_sibling
+    }
+}
+
+priv fn check_expand_use(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    nid: u32,
+    in_text: bool,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    let .Some(hsp) = doc.href_attr(nid) else { return expansion_zero() }
+    let .Some(id_sp) = dom_parse_iri(doc.buf.view_of(), hsp) else { return expansion_zero() }
+    let out = check_expand_ref(doc, mut scan, id_sp, in_text, depth + 2u32, false)?
+    expansion_add(mut out, Expansion { chars: 0u64, nodes: 1u64, shapes: 0u64, vertices: 0u64, has_text: false })?
+    let target = MarkerTarget { shapes: out.shapes, vertices: out.vertices }
+    let refs = check_references(doc, mut scan, nid, target, depth)?
+    expansion_add(mut out, refs)?
+    out
+}
+
+priv fn check_expand_children(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    nid: u32,
+    in_text: bool,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    let node = doc.nodes[nid.to_u64()]
+    let out = Expansion {
+        chars: 0u64,
+        nodes: 1u64,
+        shapes: if dos_is_marker_shape(node.tag) { 1u64 } else { 0u64 },
+        vertices: dos_vertex_bound(doc, nid, node.tag),
+        has_text: false,
+    }
+    let child = node.first_child
+    while child != NODE_NONE {
+        let sub = check_expand(doc, mut scan, child, in_text, false, depth + 1u32)?
+        expansion_add(mut out, sub)?
+        child = doc.nodes[child.to_u64()].next_sibling
+    }
+    let target = MarkerTarget { shapes: out.shapes, vertices: out.vertices }
+    let refs = check_references(doc, mut scan, nid, target, depth)?
+    expansion_add(mut out, refs)?
+    out
+}
+
+priv fn dos_is_marker_shape(tag: SvgTag) -> bool {
+    tag is .Path | .Line | .Polyline | .Polygon | .Rect | .Circle | .Ellipse
+}
+
+priv fn dos_vertex_bound(doc: SvgDocument, nid: u32, tag: SvgTag) -> u64 {
+    match tag {
+        .Path => {
+            if doc.attr(nid, "d") is .Some(sp) {
+                let n = sp.len()
+                if n > 1u64 { n } else { 1u64 }
+            } else {
+                1u64
+            }
+        }
+        .Polyline | .Polygon => {
+            if doc.attr(nid, "points") is .Some(sp) {
+                let n = sp.len()
+                if n > 1u64 { n } else { 1u64 }
+            } else {
+                1u64
+            }
+        }
+        .Line => 2u64
+        .Rect | .Circle | .Ellipse => 8u64
+        _ => 0u64
+    }
+}
+
+priv fn check_references(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    nid: u32,
+    target: MarkerTarget,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    let out = expansion_zero()
+    let node = doc.nodes[nid.to_u64()]
+    let buf = doc.buf.view_of()
+    if node.tag is .FeImage {
+        if doc.href_attr(nid) is .Some(hsp) {
+            if dom_parse_iri(buf, hsp) is .Some(id_sp) {
+                let img = check_expand_ref(doc, mut scan, id_sp, false, depth + 2u32, true)?
+                let clean = Expansion { chars: img.chars, nodes: img.nodes, shapes: 0u64, vertices: 0u64, has_text: img.has_text }
+                expansion_add(mut out, clean)?
+            }
+        }
+    }
+    let start = node.attr_start.to_u64()
+    let end = start + node.attr_len.to_u64()
+    let i = start
+    while i < end {
+        let a = doc.attrs[i]
+        let name = doc.span_bytes(a.local)
+        if std.bytes.eq(name, b"style") {
+            let sub = check_inline_style(doc, mut scan, nid, a.value, target, depth)?
+            expansion_add(mut out, sub)?
+        } else {
+            let sub = check_property_use(doc, mut scan, nid, name, a.value, target, depth)?
+            expansion_add(mut out, sub)?
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn check_inline_style(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    nid: u32,
+    style_sp: ByteSpan,
+    target: MarkerTarget,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    let out = expansion_zero()
+    let saved = scan.style_decls.len()
+    css_parse_inline_decls(doc.buf.view_of(), style_sp, mut scan.style_decls)
+    let end = scan.style_decls.len()
+    let i = saved
+    while i < end {
+        let d = scan.style_decls[i]
+        let prop = doc.span_bytes(d.name)
+        if std.bytes.eq_ignore_ascii_case(prop, 0, prop.len(), "marker") {
+            expansion_add(mut out, check_property_use(doc, mut scan, nid, b"marker-start", d.value, target, depth)?)?
+            expansion_add(mut out, check_property_use(doc, mut scan, nid, b"marker-mid", d.value, target, depth)?)?
+            expansion_add(mut out, check_property_use(doc, mut scan, nid, b"marker-end", d.value, target, depth)?)?
+        } else {
+            expansion_add(mut out, check_property_use(doc, mut scan, nid, prop, d.value, target, depth)?)?
+        }
+        i += 1
+    }
+    scan.style_decls.truncate(saved)
+    out
+}
+
+priv fn check_property_use(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    nid: u32,
+    prop_name: [u8],
+    val_sp: ByteSpan,
+    target: MarkerTarget,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    let .Some(kind) = dos_resource_kind_of_prop(prop_name) else { return expansion_zero() }
+    let buf = doc.buf.view_of()
+    let trimmed = dom_trim_span(buf, val_sp)
+    let vbytes = doc.span_bytes(trimmed)
+    if std.bytes.eq_ignore_ascii_case(vbytes, 0, vbytes.len(), "inherit") {
+        if kind is .Marker { return expansion_zero() }
+        let .Some(inh_val) = dos_inherited_prop(doc, nid, prop_name) else { return expansion_zero() }
+        return check_value_use(doc, mut scan, prop_name, kind, inh_val, target, depth)?
+    }
+    check_value_use(doc, mut scan, prop_name, kind, trimmed, target, depth)?
+}
+
+priv fn dos_inherited_prop(doc: SvgDocument, nid: u32, prop_name: [u8]) -> Option<ByteSpan> {
+    let buf = doc.buf.view_of()
+    let p = doc.nodes[nid.to_u64()].parent
+    let steps: u32 = 0
+    while p != NODE_NONE && steps < MAX_DEPTH {
+        steps += 1u32
+        if dos_node_prop_value(doc, p, prop_name) is .Some(v) {
+            let tv = dom_trim_span(buf, v)
+            let vb = doc.span_bytes(tv)
+            if std.bytes.eq_ignore_ascii_case(vb, 0, vb.len(), "inherit") {
+                p = doc.nodes[p.to_u64()].parent
+                continue
+            }
+            return .Some(tv)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn dos_node_prop_value(doc: SvgDocument, nid: u32, prop_name: [u8]) -> Option<ByteSpan> {
+    let node = doc.nodes[nid.to_u64()]
+    let start = node.attr_start.to_u64()
+    let end = start + node.attr_len.to_u64()
+    let i = start
+    while i < end {
+        let a = doc.attrs[i]
+        let ls = doc.span_bytes(a.local)
+        if ls.len() == prop_name.len() && std.bytes.eq(ls, prop_name) {
+            return .Some(a.value)
+        }
+        i += 1
+    }
+    if !node.style_span.is_empty() {
+        let decls: Vec<CssDecl> = []
+        css_parse_inline_decls(doc.buf.view_of(), node.style_span, mut decls)
+        let found: Option<ByteSpan> = .None
+        for k in 0..decls.len() {
+            let dn = doc.span_bytes(decls[k].name)
+            if dn.len() == prop_name.len() && dos_bytes_eq_ci(dn, prop_name) {
+                found = .Some(decls[k].value)
+            }
+        }
+        return found
+    }
+    .None
+}
+
+priv fn dos_bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32u8 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn check_value_use(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    prop_name: [u8],
+    kind: DosResourceKind,
+    val_sp: ByteSpan,
+    target: MarkerTarget,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    let out = expansion_zero()
+    let buf = doc.buf.view_of()
+    if kind is .Filter {
+        let saved = scan.iris_scratch.len()
+        dom_collect_func_iris(buf, val_sp, mut scan.iris_scratch)
+        let end = scan.iris_scratch.len()
+        let i = saved
+        while i < end {
+            let id_sp = scan.iris_scratch[i]
+            let sub = check_resource_use(doc, mut scan, id_sp, kind, prop_name, target, depth)?
+            expansion_add(mut out, sub)?
+            i += 1
+        }
+        scan.iris_scratch.truncate(saved)
+    } else if dom_parse_func_iri(buf, val_sp) is .Some(id_sp) {
+        let sub = check_resource_use(doc, mut scan, id_sp, kind, prop_name, target, depth)?
+        expansion_add(mut out, sub)?
+    }
+    out
+}
+
+priv fn check_resource_use(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    id_sp: ByteSpan,
+    kind: DosResourceKind,
+    prop_name: [u8],
+    target: MarkerTarget,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    let id_str = dom_span_to_str(doc.buf.view_of(), id_sp)
+    let .Some(res_id) = doc.lookup_last_id(id_str) else { return expansion_zero() }
+    let rnode = doc.nodes[res_id.to_u64()]
+    let .Some(rkind) = dos_resource_kind_of_tag(rnode.tag) else { return expansion_zero() }
+    if rkind != kind { return expansion_zero() }
+    if dos_resource_is_cached(doc, rkind, res_id) {
+        if scan.counted.contains(res_id) { return expansion_zero() }
+        scan.counted.insert(res_id, 1u8)
+    }
+    let body = check_resource_body(doc, mut scan, res_id, rkind, depth + 4u32)?
+    let clean = Expansion { chars: body.chars, nodes: body.nodes, shapes: 0u64, vertices: 0u64, has_text: body.has_text }
+    let mult: u64 = if kind is .Marker {
+        if std.bytes.eq_ignore_ascii_case(prop_name, 0, prop_name.len(), "marker-start")
+            || std.bytes.eq_ignore_ascii_case(prop_name, 0, prop_name.len(), "marker-end")
+        {
+            if target.shapes > 1u64 { target.shapes } else { 1u64 }
+        } else {
+            if target.vertices > 1u64 { target.vertices } else { 1u64 }
+        }
+    } else {
+        1u64
+    }
+    expansion_scaled(clean, mult)?
+}
+
+priv fn check_resource_body(
+    doc: SvgDocument,
+    mut scan: TextScan,
+    res_id: u32,
+    rkind: DosResourceKind,
+    depth: u32,
+) -> Expansion fails { SvgError } {
+    if (try scan.resource_memo.get(res_id)).ok() is .Some(cached) { return cached }
+    if visiting_contains(scan.visiting, res_id) { return expansion_zero() }
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    scan.visiting.push(res_id)
+    let res: Result<Expansion, SvgError> = try {
+        let body = expansion_zero()
+        let buf = doc.buf.view_of()
+        if doc.href_attr(res_id) is .Some(hsp) {
+            if dom_parse_iri(buf, hsp) is .Some(link_sp) {
+                let link_str = dom_span_to_str(buf, link_sp)
+                if doc.lookup_last_id(link_str) is .Some(linked_id) {
+                    if dos_resource_kind_of_tag(doc.nodes[linked_id.to_u64()].tag) is .Some(lk) {
+                        if lk == rkind {
+                            let sub = check_resource_body(doc, mut scan, linked_id, lk, depth + 4u32)?
+                            expansion_add(mut body, sub)?
+                        }
+                    }
+                }
+            }
+        }
+        let child = doc.nodes[res_id.to_u64()].first_child
+        while child != NODE_NONE {
+            let sub = check_expand(doc, mut scan, child, false, true, depth + 1u32)?
+            expansion_add(mut body, sub)?
+            child = doc.nodes[child.to_u64()].next_sibling
+        }
+        let target = MarkerTarget { shapes: body.shapes, vertices: body.vertices }
+        let refs = check_references(doc, mut scan, res_id, target, depth)?
+        expansion_add(mut body, refs)?
+        .Ok(body)
+    } catch {
+        e => .Err(e)
+    }
+    scan.visiting.truncate(scan.visiting.len() - 1)
+    let body = res?
+    scan.resource_memo.insert(res_id, body)
+    body
+}
+
+priv fn check_stylesheet_refs(doc: SvgDocument, mut scan: TextScan, mut total: Expansion) fails { SvgError } {
+    if !doc.has_style_tags { return }
+    let buf = doc.buf.view_of()
+    let seen_res = std.SecureMap.with_key<u32, u8>(bsvg_sip_key())
+    let res_ids: Vec<u32> = []
+    for si in 0..doc.style_nodes.len() {
+        let style_nid = doc.style_nodes[si]
+        let child = doc.nodes[style_nid.to_u64()].first_child
+        while child != NODE_NONE {
+            let cn = doc.nodes[child.to_u64()]
+            if cn.tag is .TextNode && !cn.text_span().is_empty() {
+                let saved = scan.iris_scratch.len()
+                dom_collect_func_iris(buf, cn.text_span(), mut scan.iris_scratch)
+                let end = scan.iris_scratch.len()
+                let i = saved
+                while i < end {
+                    let id_str = dom_span_to_str(buf, scan.iris_scratch[i])
+                    if doc.lookup_last_id(id_str) is .Some(rid) {
+                        if dos_resource_kind_of_tag(doc.nodes[rid.to_u64()].tag) is .Some(_) {
+                            if !seen_res.contains(rid) {
+                                seen_res.insert(rid, 1u8)
+                                res_ids.push(rid)
+                            }
+                        }
+                    }
+                    i += 1
+                }
+                scan.iris_scratch.truncate(saved)
+            }
+            child = cn.next_sibling
+        }
+    }
+    if res_ids.is_empty() { return }
+    let expanded = if total.nodes > 1u64 { total.nodes } else { 1u64 }
+    let vertices = if total.vertices > 1u64 { total.vertices } else { 1u64 }
+    for ri in 0..res_ids.len() {
+        let rid = res_ids[ri]
+        let .Some(rkind) = dos_resource_kind_of_tag(doc.nodes[rid.to_u64()].tag) else { continue }
+        let cached = dos_resource_is_cached(doc, rkind, rid)
+        if cached && scan.counted.contains(rid) { continue }
+        let body = check_resource_body(doc, mut scan, rid, rkind, 0u32)?
+        let mult: u64 = match rkind {
+            .Marker => vertices
+            _ => if cached { 1u64 } else { expanded }
+        }
+        expansion_add(mut total, expansion_scaled(body, mult)?)?
+    }
+}
+
+// ============================================================================
+// Part 2: `estimate_layer_pixels` (`layers::peak` exact pre-render budget)
+// ============================================================================
+
+/// Parsed inline `data:image/*` payload MIME kind.
+@derive(Copy, std.Eq, std.Show)
+pub enum InlineImageMime {
+    Png
+    Jpeg
+    Gif
+    Webp
+}
+
+/// Estimates peak concurrent offscreen layer pixels before allocating any raster buffers.
+/// Fails with `SvgError.TooManyNodes` (> `MAX_VISITS`) or `SvgError.OverBudget` (> `MAX_LAYER_PIXELS`).
+pub fn estimate_layer_pixels(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    root_tf: Transform64,
+    canvas_w: u32,
+    canvas_h: u32,
+    mut path_scratch: PathBuf,
+) -> f64 fails { SvgError } {
+    if doc.root == NODE_NONE { return 0.0 }
+    let clamp_w = 5.0 * canvas_w.to_f64()
+    let clamp_h = 5.0 * canvas_h.to_f64()
+    let visits: u32 = 0u32
+    let matched: Vec<CssMatchedRule> = Vec.with_capacity<CssMatchedRule>(0)
+    let decls: Vec<CssDecl> = Vec.with_capacity<CssDecl>(0)
+    let peak = dos_walk_children(doc, sheet, doc.root, root_tf, clamp_w, clamp_h, 0u32, mut visits, mut path_scratch, mut matched, mut decls)?
+    if peak > MAX_LAYER_PIXELS.to_f64() {
+        fail .OverBudget { pixels: peak.to_u64() }
+    }
+    peak
+}
+
+priv fn dos_walk_children(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    parent_id: u32,
+    ts: Transform64,
+    clamp_w: f64,
+    clamp_h: f64,
+    depth: u32,
+    mut visits: u32,
+    mut path: PathBuf,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+) -> f64 fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let peak = 0.0
+    let child = doc.nodes[parent_id.to_u64()].first_child
+    while child != NODE_NONE {
+        let cn = doc.nodes[child.to_u64()]
+        if !(cn.tag is .TextNode) && !is_non_rendered_tag(cn.tag) && !(cn.tag is .Symbol) {
+            visits = visits.saturating_add(1u32)
+            if visits > MAX_VISITS { fail .TooManyNodes }
+            let cost = dos_walk_node(doc, sheet, child, ts, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+            if cost > peak { peak = cost }
+        }
+        child = cn.next_sibling
+    }
+    peak
+}
+
+priv fn dos_walk_node(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    nid: u32,
+    parent_ts: Transform64,
+    clamp_w: f64,
+    clamp_h: f64,
+    depth: u32,
+    mut visits: u32,
+    mut path: PathBuf,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+) -> f64 fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let node = doc.nodes[nid.to_u64()]
+    let buf = doc.buf.view_of()
+    let local_tf = if doc.attr(nid, "transform") is .Some(tsp) {
+        parse_transform64(buf, tsp)
+    } else {
+        tf64_identity()
+    }
+    let ts = tf64_mul(parent_ts, local_tf)
+
+    // Check isolation triggers (opacity < 1, clip-path, mask, filter, blend mode != Normal).
+    let (opacity, clip_sp, mask_sp, filter_sp, is_blend, fill_sp, stroke_sp) = dos_extract_isolation(doc, sheet, nid, mut matched, mut decls)
+    let has_clip = !clip_sp.is_empty()
+    let has_mask = !mask_sp.is_empty()
+    let has_filter = !filter_sp.is_empty()
+    let isolated = opacity < 1.0 || has_clip || has_mask || has_filter || is_blend
+
+    let inner_cost = 0.0
+    if node.tag is .Image {
+        inner_cost = dos_image_cost(doc, nid)
+    } else if node.tag is .Use {
+        if doc.href_attr(nid) is .Some(hsp) {
+            if dom_parse_iri(buf, hsp) is .Some(id_sp) {
+                let id_str = dom_span_to_str(buf, id_sp)
+                if doc.lookup_first_id(id_str) is .Some(target_id) {
+                    let ux = if doc.attr(nid, "x") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { 0.0 }
+                    let uy = if doc.attr(nid, "y") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { 0.0 }
+                    let uts = if ux != 0.0 || uy != 0.0 { tf64_mul(ts, tf64_translate(ux, uy)) } else { ts }
+                    if doc.nodes[target_id.to_u64()].tag is .Symbol {
+                        inner_cost = dos_walk_children(doc, sheet, target_id, uts, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+                    } else {
+                        inner_cost = dos_walk_node(doc, sheet, target_id, uts, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+                    }
+                }
+            }
+        }
+    } else {
+        // Pattern paint cost on shapes.
+        if !fill_sp.is_empty() {
+            let pc = dos_pattern_cost(doc, sheet, fill_sp, ts, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+            if pc > inner_cost { inner_cost = pc }
+        }
+        if !stroke_sp.is_empty() {
+            let pc = dos_pattern_cost(doc, sheet, stroke_sp, ts, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+            if pc > inner_cost { inner_cost = pc }
+        }
+        if node.first_child != NODE_NONE {
+            let cc = dos_walk_children(doc, sheet, nid, ts, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+            if cc > inner_cost { inner_cost = cc }
+        }
+    }
+
+    if !isolated {
+        return inner_cost
+    }
+    let user_bb = compute_drawn_bbox(doc, nid, tf64_identity(), 0u32, mut path)
+    let layer = if user_bb.valid {
+        let tbb = rect64_transform(user_bb, ts)
+        if tbb.valid {
+            let lw = std.f64.ceil(tbb.max_x - tbb.min_x) + 4.0
+            let lh = std.f64.ceil(tbb.max_y - tbb.min_y) + 4.0
+            let cw = if lw < clamp_w { lw } else { clamp_w }
+            let ch = if lh < clamp_h { lh } else { clamp_h }
+            cw * ch
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+    let after = inner_cost
+    if has_filter {
+        let fc = dos_filter_list_cost(doc, sheet, filter_sp, user_bb, ts, layer, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+        if fc > after { after = fc }
+    }
+    if has_clip {
+        if dom_parse_func_iri(buf, clip_sp) is .Some(cid_sp) {
+            let cid = dom_span_to_str(buf, cid_sp)
+            if doc.lookup_last_id(cid) is .Some(cnid) {
+                let cc = dos_clip_cost(doc, sheet, cnid, ts, layer, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+                if cc > after { after = cc }
+            }
+        }
+    }
+    if has_mask {
+        if dom_parse_func_iri(buf, mask_sp) is .Some(mid_sp) {
+            let mid = dom_span_to_str(buf, mid_sp)
+            if doc.lookup_last_id(mid) is .Some(mnid) {
+                let mc = dos_mask_cost(doc, sheet, mnid, ts, layer, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+                if mc > after { after = mc }
+            }
+        }
+    }
+    layer + after
+}
+
+priv fn dos_extract_isolation(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    nid: u32,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+) -> (f64, ByteSpan, ByteSpan, ByteSpan, bool, ByteSpan, ByteSpan) {
+    let opacity = 1.0
+    let clip_sp = span_empty()
+    let mask_sp = span_empty()
+    let filter_sp = span_empty()
+    let is_blend = false
+    let fill_sp = span_empty()
+    let stroke_sp = span_empty()
+    let node = doc.nodes[nid.to_u64()]
+    let buf = doc.buf.view_of()
+    // 1. Presentation attributes
+    let start = node.attr_start.to_u64()
+    let end = start + node.attr_len.to_u64()
+    let i = start
+    while i < end {
+        let a = doc.attrs[i]
+        let nm = doc.span_bytes(a.local)
+        dos_apply_iso_prop(buf, nm, a.value, mut opacity, mut clip_sp, mut mask_sp, mut filter_sp, mut is_blend, mut fill_sp, mut stroke_sp)
+        i += 1
+    }
+    // 2. Stylesheet rules (only if stylesheet has rules)
+    if !sheet.is_empty() {
+        css_match_node(doc, sheet, nid, mut matched)
+        let sbuf = sheet.buf.view_of()
+        for mi in 0..matched.len() {
+            let r = sheet.rules[matched[mi].rule_idx.to_u64()]
+            let ds = r.decl_start.to_u64()
+            let de = ds + r.decl_len.to_u64()
+            let k = ds
+            while k < de {
+                let d = sheet.decls[k]
+                let nm = sbuf[d.name.start.to_u64()..d.name.end.to_u64()]
+                // Note: spans inside `sheet.buf` only affect `opacity` / `mix-blend-mode` directly here;
+                // url(#id) in `<style>` for DoS is conservatively handled if `opacity`/`mix-blend-mode`.
+                if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "opacity") {
+                    opacity = dos_clamp_f64(parse_f64_or(sbuf, d.value, 1.0), 0.0, 1.0)
+                } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "mix-blend-mode") {
+                    let vs = sbuf[d.value.start.to_u64()..d.value.end.to_u64()]
+                    if css_parse_blend_mode(vs) is .Some(bm) {
+                        is_blend = !(bm is .SourceOver)
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+    // 3. Inline style
+    if !node.style_span.is_empty() {
+        decls.clear()
+        css_parse_inline_decls(buf, node.style_span, mut decls)
+        for k in 0..decls.len() {
+            let d = decls[k]
+            let nm = doc.span_bytes(d.name)
+            dos_apply_iso_prop(buf, nm, d.value, mut opacity, mut clip_sp, mut mask_sp, mut filter_sp, mut is_blend, mut fill_sp, mut stroke_sp)
+        }
+    }
+    (opacity, clip_sp, mask_sp, filter_sp, is_blend, fill_sp, stroke_sp)
+}
+
+priv fn dos_apply_iso_prop(
+    buf: [u8],
+    nm: [u8],
+    val: ByteSpan,
+    mut opacity: f64,
+    mut clip_sp: ByteSpan,
+    mut mask_sp: ByteSpan,
+    mut filter_sp: ByteSpan,
+    mut is_blend: bool,
+    mut fill_sp: ByteSpan,
+    mut stroke_sp: ByteSpan,
+) {
+    if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "opacity") {
+        opacity = dos_clamp_f64(parse_f64_or(buf, val, 1.0), 0.0, 1.0)
+    } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "clip-path") {
+        clip_sp = val
+    } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "mask") {
+        mask_sp = val
+    } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "filter") {
+        filter_sp = val
+    } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "mix-blend-mode") {
+        let tv = dom_trim_span(buf, val)
+        if css_parse_blend_mode(buf[tv.start.to_u64()..tv.end.to_u64()]) is .Some(bm) {
+            is_blend = !(bm is .SourceOver)
+        }
+    } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "fill") {
+        fill_sp = val
+    } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "stroke") {
+        stroke_sp = val
+    }
+}
+
+priv fn dos_filter_list_cost(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    filter_sp: ByteSpan,
+    user_bb: Rect64,
+    ts: Transform64,
+    layer: f64,
+    depth: u32,
+    mut visits: u32,
+    mut path: PathBuf,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+) -> f64 fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let buf = doc.buf.view_of()
+    let iris: Vec<ByteSpan> = []
+    dom_collect_func_iris(buf, filter_sp, mut iris)
+    let peak = 0.0
+    for i in 0..iris.len() {
+        let fid = dom_span_to_str(buf, iris[i])
+        if doc.lookup_last_id(fid) is .Some(fnid) {
+            if doc.nodes[fnid.to_u64()].tag is .Filter {
+                let fc = dos_single_filter_cost(doc, sheet, fnid, user_bb, ts, layer, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+                if fc > peak { peak = fc }
+            }
+        }
+    }
+    peak
+}
+
+priv fn dos_single_filter_cost(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    fnid: u32,
+    user_bb: Rect64,
+    ts: Transform64,
+    layer: f64,
+    depth: u32,
+    mut visits: u32,
+    mut path: PathBuf,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+) -> f64 fails { SvgError } {
+    let buf = doc.buf.view_of()
+    let user_space = if doc.attr(fnid, "filterUnits") is .Some(sp) {
+        std.bytes.eq(doc.span_bytes(dom_trim_span(buf, sp)), b"userSpaceOnUse")
+    } else {
+        false
+    }
+    let rx = 0.0
+    let ry = 0.0
+    let rw = 0.0
+    let rh = 0.0
+    if user_space {
+        rx = if doc.attr(fnid, "x") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { -0.1 }
+        ry = if doc.attr(fnid, "y") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { -0.1 }
+        rw = if doc.attr(fnid, "width") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { 0.0 }
+        rh = if doc.attr(fnid, "height") is .Some(sp) { parse_length_px(buf, sp, 0.0, 12.0, 0.0) } else { 0.0 }
+    } else if user_bb.valid {
+        let bw = user_bb.max_x - user_bb.min_x
+        let bh = user_bb.max_y - user_bb.min_y
+        let fx = if doc.attr(fnid, "x") is .Some(sp) { parse_obb_coord(buf, sp, -0.1) } else { -0.1 }
+        let fy = if doc.attr(fnid, "y") is .Some(sp) { parse_obb_coord(buf, sp, -0.1) } else { -0.1 }
+        let fw = if doc.attr(fnid, "width") is .Some(sp) { parse_obb_coord(buf, sp, 1.2) } else { 1.2 }
+        let fh = if doc.attr(fnid, "height") is .Some(sp) { parse_obb_coord(buf, sp, 1.2) } else { 1.2 }
+        rx = user_bb.min_x + fx * bw
+        ry = user_bb.min_y + fy * bh
+        rw = fw * bw
+        rh = fh * bh
+    }
+    if !(rw > 0.0 && rh > 0.0) { return 0.0 }
+    let treg = rect64_transform(Rect64 { valid: true, min_x: rx, min_y: ry, max_x: rx + rw, max_y: ry + rh }, ts)
+    if !treg.valid { return 0.0 }
+    let reg_w = std.f64.ceil(treg.max_x - treg.min_x) + 1.0
+    let reg_h = std.f64.ceil(treg.max_y - treg.min_y) + 1.0
+    let prim_count: u64 = 0
+    let content_cost = 0.0
+    let (sx, sy) = ts.get_scale()
+    let child = doc.nodes[fnid.to_u64()].first_child
+    while child != NODE_NONE {
+        let cn = doc.nodes[child.to_u64()]
+        if !(cn.tag is .TextNode) {
+            prim_count += 1
+            if cn.tag is .FeImage {
+                if doc.href_attr(child) is .Some(hsp) {
+                    if dom_parse_iri(buf, hsp) is .Some(id_sp) {
+                        let id_s = dom_span_to_str(buf, id_sp)
+                        if doc.lookup_last_id(id_s) is .Some(tid) {
+                            let c = dos_walk_node(doc, sheet, tid, tf64_scale(sx, sy), reg_w, reg_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+                            if c > content_cost { content_cost = c }
+                        }
+                    }
+                }
+            }
+        }
+        child = cn.next_sibling
+    }
+    let reg_area = reg_w * reg_h
+    let base_area = if reg_area > layer { reg_area } else { layer }
+    (prim_count.to_f64() + 2.0) * base_area + content_cost
+}
+
+priv fn dos_clip_cost(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    cnid: u32,
+    ts: Transform64,
+    layer: f64,
+    clamp_w: f64,
+    clamp_h: f64,
+    depth: u32,
+    mut visits: u32,
+    mut path: PathBuf,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+) -> f64 fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let buf = doc.buf.view_of()
+    let ctf = if doc.attr(cnid, "transform") is .Some(tsp) { parse_transform64(buf, tsp) } else { tf64_identity() }
+    let children_cost = dos_walk_children(doc, sheet, cnid, tf64_mul(ts, ctf), clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+    let nested_cost = 0.0
+    if doc.attr(cnid, "clip-path") is .Some(csp) {
+        if dom_parse_func_iri(buf, csp) is .Some(nid_sp) {
+            let id_s = dom_span_to_str(buf, nid_sp)
+            if doc.lookup_last_id(id_s) is .Some(next_id) {
+                if next_id != cnid {
+                    nested_cost = dos_clip_cost(doc, sheet, next_id, ts, layer, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+                }
+            }
+        }
+    }
+    let sub = if children_cost > nested_cost { children_cost } else { nested_cost }
+    1.25 * layer + sub
+}
+
+priv fn dos_mask_cost(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    mnid: u32,
+    ts: Transform64,
+    layer: f64,
+    clamp_w: f64,
+    clamp_h: f64,
+    depth: u32,
+    mut visits: u32,
+    mut path: PathBuf,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+) -> f64 fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    if doc.nodes[mnid.to_u64()].first_child == NODE_NONE { return 0.0 }
+    let buf = doc.buf.view_of()
+    let content = dos_walk_children(doc, sheet, mnid, ts, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+    let nested = 0.0
+    if doc.attr(mnid, "mask") is .Some(msp) {
+        if dom_parse_func_iri(buf, msp) is .Some(nid_sp) {
+            let id_s = dom_span_to_str(buf, nid_sp)
+            if doc.lookup_last_id(id_s) is .Some(next_id) {
+                if next_id != mnid {
+                    nested = dos_mask_cost(doc, sheet, next_id, ts, layer, clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+                }
+            }
+        }
+    }
+    let sub = if content > nested { content } else { nested }
+    1.25 * layer + sub
+}
+
+priv fn dos_pattern_cost(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    paint_sp: ByteSpan,
+    ts: Transform64,
+    clamp_w: f64,
+    clamp_h: f64,
+    depth: u32,
+    mut visits: u32,
+    mut path: PathBuf,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+) -> f64 fails { SvgError } {
+    if depth > MAX_DEPTH { fail .TooManyNodes }
+    let buf = doc.buf.view_of()
+    let .Some(id_sp) = dom_parse_func_iri(buf, paint_sp) else { return 0.0 }
+    let id_s = dom_span_to_str(buf, id_sp)
+    let .Some(pnid) = doc.lookup_last_id(id_s) else { return 0.0 }
+    if !(doc.nodes[pnid.to_u64()].tag is .Pattern) { return 0.0 }
+    let pw = if doc.attr(pnid, "width") is .Some(sp) { parse_length_px(buf, sp, 100.0, 12.0, 0.0) } else { 0.0 }
+    let ph = if doc.attr(pnid, "height") is .Some(sp) { parse_length_px(buf, sp, 100.0, 12.0, 0.0) } else { 0.0 }
+    let ptf = if doc.attr(pnid, "patternTransform") is .Some(sp) { parse_transform64(buf, sp) } else { tf64_identity() }
+    let (sx, sy) = tf64_mul(ts, ptf).get_scale()
+    let tile = std.f64.round(pw * sx) * std.f64.round(ph * sy)
+    let content = dos_walk_children(doc, sheet, pnid, tf64_scale(sx, sy), clamp_w, clamp_h, depth + 1u32, mut visits, mut path, mut matched, mut decls)?
+    tile + content
+}
+
+/// Parses an inline `data:image/{png,jpeg,jpg,gif,webp}` URI into `(mime, raw_bytes)`.
+/// Rejects files, remote URLs, `data:image/svg+xml`, and non-raster MIME types.
+pub fn decode_inline_image_uri(raw: [u8]) -> Option<(InlineImageMime, Vec<u8>)> {
+    let s: u64 = 0
+    let e = raw.len()
+    while s < e && dom_is_ws(raw[s]) { s += 1 }
+    while e > s && dom_is_ws(raw[e - 1]) { e -= 1 }
+    if e - s < 12 || !std.bytes.eq_ignore_ascii_case(raw, s, s + 5, "data:") { return .None }
+    let comma = std.bytes.find_byte(raw, s + 5, e, ',')
+    if comma >= e { return .None }
+    let meta_s = s + 5
+    let semi = std.bytes.find_byte(raw, meta_s, comma, ';')
+    let mime_end = if semi < comma { semi } else { comma }
+    let mime: InlineImageMime = if std.bytes.eq_ignore_ascii_case(raw, meta_s, mime_end, "image/png") {
+        .Png
+    } else if std.bytes.eq_ignore_ascii_case(raw, meta_s, mime_end, "image/jpeg")
+        || std.bytes.eq_ignore_ascii_case(raw, meta_s, mime_end, "image/jpg")
+    {
+        .Jpeg
+    } else if std.bytes.eq_ignore_ascii_case(raw, meta_s, mime_end, "image/gif") {
+        .Gif
+    } else if std.bytes.eq_ignore_ascii_case(raw, meta_s, mime_end, "image/webp") {
+        .Webp
+    } else {
+        return .None
+    }
+    let is_b64 = false
+    if semi < comma {
+        let cur = semi + 1
+        while cur < comma {
+            let next_semi = std.bytes.find_byte(raw, cur, comma, ';')
+            let tok_end = if next_semi < comma { next_semi } else { comma }
+            let ts = cur
+            let te = tok_end
+            while ts < te && dom_is_ws(raw[ts]) { ts += 1 }
+            while te > ts && dom_is_ws(raw[te - 1]) { te -= 1 }
+            if std.bytes.eq_ignore_ascii_case(raw, ts, te, "base64") {
+                is_b64 = true
+                break
+            }
+            cur = tok_end + 1
+        }
+    }
+    let payload = raw[comma + 1..e]
+    let decoded: Vec<u8> = if is_b64 {
+        // Strip ASCII whitespace inside base64 payload before decoding.
+        let cleaned: Vec<u8> = Vec.with_capacity_u8(payload.len())
+        for k in 0..payload.len() {
+            if !dom_is_ws(payload[k]) { cleaned.push(payload[k]) }
+        }
+        let res = try { std.enc.base64_decode_vec_with(cleaned.view_of(), .Standard, .Lenient)? } catch { std.Malformed { .. } => return .None }
+        res
+    } else {
+        dos_percent_decode(payload)
+    }
+    .Some((mime, move decoded))
+}
+
+priv fn dos_percent_decode(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len())
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        if data[i] == '%' && i + 2 < n {
+            let hi = std.enc.HEX_VALUES[data[i + 1].to_u64()]
+            let lo = std.enc.HEX_VALUES[data[i + 2].to_u64()]
+            if (hi | lo) <= 15u8 {
+                out.push((hi << 4u8) | lo)
+                i += 3
+                continue
+            }
+        }
+        out.push(data[i])
+        i += 1
+    }
+    out
+}
+
+/// Estimates pixel memory cost of an inline `<image>` from its header BEFORE decoding pixels.
+priv fn dos_image_cost(doc: SvgDocument, nid: u32) -> f64 {
+    let .Some(hsp) = doc.href_attr(nid) else { return 0.0 }
+    let .Some((mime, data)) = decode_inline_image_uri(doc.span_bytes(hsp)) else { return 0.0 }
+    let bytes = data.view_of()
+    if mime is .Gif {
+        if dos_gif_first_frame_area(bytes) is .Some(area) {
+            return area
+        }
+    }
+    let caps = image.Caps { max_pixels: std.u64.MAX, max_chunks: 4096 }
+    let probed: Option<(u32, u32)> = try {
+        let hdr = image.inspect(bytes, caps)?
+        .Some((hdr.w, hdr.h))
+    } catch {
+        image.Error.PixelLimit { w, h } => .Some((w, h))
+        image.Error.Malformed => .None
+        image.Error.Unsupported => .None
+    }
+    if probed is .Some((w, h)) {
+        let area = w.to_f64() * h.to_f64()
+        return if mime is .Gif { area * 2.25 } else { area }
+    }
+    // Header-only PNG IHDR fallback so truncated PNG dimension bombs are caught before decoding.
+    if mime is .Png && bytes.len() >= 24 && std.bytes.eq(bytes[0..8], b"\x89PNG\r\n\x1a\n")
+        && std.bytes.eq(bytes[12..16], b"IHDR")
+    {
+        let w = std.bytes.load_u32_be(bytes, 16)
+        let h = std.bytes.load_u32_be(bytes, 20)
+        return w.to_f64() * h.to_f64()
+    }
+    0.0
+}
+
+/// Parses a GIF stream's first frame Image Descriptor `(frame_w, frame_h) * 2.25` (9 bytes/px).
+priv fn dos_gif_first_frame_area(data: [u8]) -> Option<f64> {
+    let n = data.len()
+    if n < 13 { return .None }
+    if !std.bytes.eq(data[0..6], b"GIF87a") && !std.bytes.eq(data[0..6], b"GIF89a") {
+        return .None
+    }
+    let packed = data[10]
+    let at: u64 = 13
+    if (packed & 0x80u8) != 0u8 {
+        let gct = 3u64 * (1u64 << ((packed & 7u8).to_u64() + 1u64))
+        if at + gct > n { return .None }
+        at += gct
+    }
+    let guard: u32 = 0
+    while at < n && guard < 4096u32 {
+        guard += 1u32
+        let b = data[at]
+        at += 1
+        if b == 0x2Cu8 {
+            if at + 9 > n { return .None }
+            let fw = std.bytes.load_u16_le(data, at + 4).to_f64()
+            let fh = std.bytes.load_u16_le(data, at + 6).to_f64()
+            return .Some(fw * fh * 9.0 / 4.0)
+        }
+        if b == 0x21u8 {
+            if at >= n { return .None }
+            at += 1 // label
+            while at < n {
+                let sz = data[at].to_u64()
+                at += 1
+                if sz == 0 { break }
+                if at + sz > n { return .None }
+                at += sz
+            }
+            continue
+        }
+        break
+    }
+    .None
+}
+
+/// Parses an `objectBoundingBox` coordinate or percentage (`"50%" -> 0.5`, `"0.5" -> 0.5`).
+pub fn parse_obb_coord(data: [u8], raw: ByteSpan, fallback: f64) -> f64 {
+    let s = dom_trim_span(data, raw)
+    if s.is_empty() { return fallback }
+    let a = s.start.to_u64()
+    let b = s.end.to_u64()
+    let .Some((v, next)) = css_parse_f64_at(data, a, b) else { return fallback }
+    if !v.is_finite() { return fallback }
+    let rest = dom_trim_span(data, ByteSpan { start: next.to_u32(), end: b.to_u32() })
+    if rest.is_empty() { return v }
+    if rest.len() == 1u64 && data[rest.start.to_u64()] == '%' {
+        return v * 0.01
+    }
+    fallback
+}

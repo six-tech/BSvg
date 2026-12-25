@@ -38,8 +38,8 @@ Pure-Blood (`caps: []`, zero `unsafe`, zero FFI) replacement for legacy `resvg` 
 ## Wave Parity Checklist
 
 - [x] **Wave 0 (`REQ-01`, `REQ-02`, `REQ-04`):** Repo scaffold, frozen `types.blood`, 59 curated SVG/SVGZ fixtures + 6 DoS fixtures + 59 `resvg 0.49.0` reference PNGs.
-- [ ] **Wave 1B (`REQ-10`):** `.svg`/`.svgz` sniff, `svg_browser_only` diagnostics, lean SVG CSS engine.
-- [ ] **Wave 1B (`REQ-11`):** Flat-slab retained DOM, dual ID tables, intrinsic `size()`, `check_text` & `estimate_layer_pixels` pre-render DoS gates.
-- [ ] **Wave 1B (`REQ-12`):** Full 9-capability analytic AA scanline rasterizer + `<text>` via `BFont`, passing ±1 LSB `image.diff` vs `refs/*.png`.
-- [ ] **Wave 1B (`REQ-13`):** `to_drawing()` standalone `VectorScene` IR + `@budget(max_heap_allocs: 0)` scratch `SvgContext` icon proof.
-- [ ] **Wave 1B (`REQ-14`):** `benches/bsvg_benches_tests.blood`, `wasm32` cdylib build, full Blood `0.0.22` finish gate (`0` lint findings).
+- [x] **Wave 1B (`REQ-10`):** `.svg`/`.svgz` sniff (`SNIFF_INFLATED = 4096`, UTF-8 BOM, XML decl, comments, `<!DOCTYPE [...]>`), `svg_browser_only` static diagnostics, lean pure-Blood SVG CSS parser & Selectors L3/L4 matcher (`simplecss` quirks, `hsl()`/`hsla()`, `url(#id) fallback`, `inherit`, zero `blood-web`).
+- [x] **Wave 1B (`REQ-11`):** Flat-slab retained DOM (`Vec<SvgNode>`, `NodeId`), dual `std.SecureMap.with_key` ID tables (first-id-wins & last-id-wins), `<defs>`/`<use>`/`<tref>` cycle/depth guards, intrinsic `size()` & `reported_size()`, exact pre-render `check_text` & `estimate_layer_pixels` DoS gates.
+- [x] **Wave 1B (`REQ-12`):** Full 9-capability analytic AA scanline rasterizer (exact `tiny-skia 0.12.0` fixed-point `SkEdge` + `EdgeClipper` + `walk_edges`/`SuperBlitter` + `lowp`/`highp` blitting, exact `f32` `tiny-skia-path 0.12.0` `PathDasher` + `PathStroker`, exact `resvg 0.49.0` 5-step Kovesi `box_blur` + 4-step `iir_blur` + `sRGB`/`linearRGB` filters, 15 `mix-blend-mode`s, inline `data:image/*`, `<text>`/`<tspan>` via `BFont`), passing **59 / 59** fixtures under strict `image.diff(..., DiffOptions.within(1))` (`0` waivers, `0` tolerance weakening).
+- [x] **Wave 1B (`REQ-13`):** `to_drawing()` / `to_drawing_with_fit()` standalone `VectorScene` IR (zero `Tinto` dependency, `MAX_VECTOR_OPS = 1_048_576`) + `@budget(max_heap_allocs: 0)` reusable `SvgContext` icon proof in `--release`.
+- [x] **Wave 1B (`REQ-14`):** `benches/bsvg_benches_tests.blood`, `wasm32-unknown-unknown --emit cdylib` (`2,813 B` probe), `tools/check_core_size.py`, and full Blood `0.0.22` finish gate (`blood check`, `blood lint --json` = `0` findings, dev & `--release` `blood test --all-reaching` = `0` failed/`0` skipped/`0` refused).

@@ -1,4 +1,5 @@
-/// Pure-Blood retained SVG engine, CSS cascade, DoS budgets, analytic AA rasterizer, and vector IR (`bsvg`).
+/// Pure-Blood retained SVG engine, CSS cascade, DoS budgets, analytic AA rasterizer,
+/// `<text>` via `BFont`, and standalone vector IR (`bsvg`, `caps: []`).
 namespace bsvg
 
 /// Package semantic version.

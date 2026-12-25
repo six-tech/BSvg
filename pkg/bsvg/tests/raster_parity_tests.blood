@@ -1,0 +1,211 @@
+/// 59-fixture visual-diff conformance suite comparing `bsvg` rasterization against
+/// deterministic `resvg 0.49.0` reference PNGs using `image.diff(..., DiffOptions.within(1))` (`REQ-12`).
+namespace bsvg
+
+priv fn rp_find_fixture(rel: str) -> str needs { std.sys.Fs } {
+    let p1 = "BSvg/pkg/bsvg/tests/fixtures/$rel"
+    if (std.sys.Fs.exists(p1) ?? false) { return p1 }
+    let p2 = "pkg/bsvg/tests/fixtures/$rel"
+    if (std.sys.Fs.exists(p2) ?? false) { return p2 }
+    "tests/fixtures/$rel"
+}
+
+priv fn rp_find_font(name: str) -> str needs { std.sys.Fs } {
+    let p1 = "BFont/pkg/bfont/tests/fixtures/$name"
+    if (std.sys.Fs.exists(p1) ?? false) { return p1 }
+    let p2 = "../BFont/pkg/bfont/tests/fixtures/$name"
+    if (std.sys.Fs.exists(p2) ?? false) { return p2 }
+    "../../../BFont/pkg/bfont/tests/fixtures/$name"
+}
+
+priv fn rp_load_test_fonts() -> bfont.FontDatabase needs { std.sys.Fs } {
+    let db = bfont.FontDatabase.new()
+    let font_files: [str; 3] = [
+        "Inter-Regular.ttf",
+        "Inter-Bold.ttf",
+        "JetBrainsMono-Regular.ttf",
+    ]
+    for i in 0..font_files.len() {
+        let path = rp_find_font(font_files[i])
+        if (std.sys.Fs.exists(path) ?? false) {
+            if (try std.sys.Fs.read(path)) is .Ok(data) {
+                let _ = try db.register_bytes(data.view_of())
+            }
+        }
+    }
+    db
+}
+
+priv fn check_fixture_parity(
+    svg_rel: str,
+    ref_stem: str,
+    fonts: bfont.FontDatabase,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let svg_bytes = std.sys.Fs.read(rp_find_fixture(svg_rel)) catch { _ => { std.sys.Stdio.eprintln("READ FAIL $svg_rel"); return false } }
+    let ref_png = std.sys.Fs.read(rp_find_fixture("refs/$ref_stem.png")) catch { _ => { std.sys.Stdio.eprintln("REF FAIL $svg_rel"); return false } }
+    let expected = image.decode(ref_png.view_of(), image.Caps.default()) catch { _ => { std.sys.Stdio.eprintln("DEC FAIL $svg_rel"); return false } }
+    let raster = rasterize_scaled_with_fonts(svg_bytes.view_of(), 1.0f32, .None, fonts) catch { _ => { std.sys.Stdio.eprintln("RAST FAIL $svg_rel"); return false } }
+    if raster.width != expected.w || raster.height != expected.h {
+        std.sys.Stdio.eprintln("SIZE FAIL $svg_rel: got ${raster.width}x${raster.height} exp ${expected.w}x${expected.h}")
+        return false
+    }
+    let straight = raster.to_straight_rgba8()
+    let actual = image.Image { w: raster.width, h: raster.height, pixels: move straight }
+    let report = image.diff(expected, actual, image.DiffOptions.within(1u8)) catch { _ => { std.sys.Stdio.eprintln("DIFF ERR $svg_rel"); return false } }
+    if !report.passed() {
+        let msg = "FAIL $svg_rel: mism=${report.mismatched}/${report.total_pixels()} max=${report.max_delta}"
+        std.sys.Stdio.eprintln(msg)
+        return false
+    }
+    true
+}
+
+test "resvg parity: legacy + basic shapes, paths, transforms, viewBox, fill-rule (12 fixtures)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let fonts = rp_load_test_fonts()
+        let cases: [(str, str); 12] = [
+            ("legacy_half_alpha.svg", "legacy_half_alpha"),
+            ("legacy_icon.svg", "legacy_icon"),
+            ("legacy_logo.svg", "legacy_logo"),
+            ("legacy_text.svg", "legacy_text"),
+            ("01_rect_rounded.svg", "01_rect_rounded"),
+            ("02_circle_ellipse.svg", "02_circle_ellipse"),
+            ("03_polygon_polyline_line.svg", "03_polygon_polyline_line"),
+            ("04_path_cubic_quad.svg", "04_path_cubic_quad"),
+            ("05_path_arcs.svg", "05_path_arcs"),
+            ("06_transforms_nested.svg", "06_transforms_nested"),
+            ("07_viewbox_aspect.svg", "07_viewbox_aspect"),
+            ("08_fill_rules_evenodd.svg", "08_fill_rules_evenodd"),
+        ]
+        let ok = true
+        for i in 0..cases.len() {
+            if !check_fixture_parity(cases[i].0, cases[i].1, fonts) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "resvg parity: CSS selectors, specificity, inline style, hsl, url fallback, quirks (7 fixtures)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let fonts = rp_load_test_fonts()
+        let cases: [(str, str); 7] = [
+            ("09_css_element_class_id.svg", "09_css_element_class_id"),
+            ("10_css_specificity_cascade.svg", "10_css_specificity_cascade"),
+            ("11_css_combinators_attr.svg", "11_css_combinators_attr"),
+            ("12_css_inline_override.svg", "12_css_inline_override"),
+            ("13_css_hsl_hsla_currentcolor.svg", "13_css_hsl_hsla_currentcolor"),
+            ("14_css_url_fallback.svg", "14_css_url_fallback"),
+            ("15_css_quirks_inherit.svg", "15_css_quirks_inherit"),
+        ]
+        let ok = true
+        for i in 0..cases.len() {
+            if !check_fixture_parity(cases[i].0, cases[i].1, fonts) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "resvg parity: linear & radial gradients with fx/fy/fr/spread/transform/href (7 fixtures)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let fonts = rp_load_test_fonts()
+        let cases: [(str, str); 7] = [
+            ("16_linear_gradient_basic.svg", "16_linear_gradient_basic"),
+            ("17_linear_gradient_spread_reflect.svg", "17_linear_gradient_spread_reflect"),
+            ("18_linear_gradient_transform.svg", "18_linear_gradient_transform"),
+            ("19_radial_gradient_basic.svg", "19_radial_gradient_basic"),
+            ("20_radial_gradient_focal_fx_fy.svg", "20_radial_gradient_focal_fx_fy"),
+            ("21_radial_gradient_fr_spread.svg", "21_radial_gradient_fr_spread"),
+            ("22_gradient_href_inherit.svg", "22_gradient_href_inherit"),
+        ]
+        let ok = true
+        for i in 0..cases.len() {
+            if !check_fixture_parity(cases[i].0, cases[i].1, fonts) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "resvg parity: strokes (dasharray, dashoffset, caps, joins, opacity) (5 fixtures)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let fonts = rp_load_test_fonts()
+        let cases: [(str, str); 5] = [
+            ("23_stroke_dasharray_basic.svg", "23_stroke_dasharray_basic"),
+            ("24_stroke_dashoffset.svg", "24_stroke_dashoffset"),
+            ("25_stroke_caps_butt_round_square.svg", "25_stroke_caps_butt_round_square"),
+            ("26_stroke_joins_miter_round_bevel.svg", "26_stroke_joins_miter_round_bevel"),
+            ("27_stroke_opacity_width.svg", "27_stroke_opacity_width"),
+        ]
+        let ok = true
+        for i in 0..cases.len() {
+            if !check_fixture_parity(cases[i].0, cases[i].1, fonts) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "resvg parity: clipPath, mask, pattern, and defs/use (9 fixtures)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let fonts = rp_load_test_fonts()
+        let cases: [(str, str); 9] = [
+            ("28_clip_path_circle.svg", "28_clip_path_circle"),
+            ("29_clip_path_nested.svg", "29_clip_path_nested"),
+            ("30_clip_path_evenodd.svg", "30_clip_path_evenodd"),
+            ("31_clip_path_object_bbox.svg", "31_clip_path_object_bbox"),
+            ("32_mask_luminance.svg", "32_mask_luminance"),
+            ("33_mask_alpha.svg", "33_mask_alpha"),
+            ("34_pattern_checker.svg", "34_pattern_checker"),
+            ("35_pattern_stripes_transform.svg", "35_pattern_stripes_transform"),
+            ("36_defs_use_nested.svg", "36_defs_use_nested"),
+        ]
+        let ok = true
+        for i in 0..cases.len() {
+            if !check_fixture_parity(cases[i].0, cases[i].1, fonts) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "resvg parity: 8 SVG filter primitives (8 fixtures)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let fonts = rp_load_test_fonts()
+        let cases: [(str, str); 8] = [
+            ("37_filter_gaussian_blur.svg", "37_filter_gaussian_blur"),
+            ("38_filter_drop_shadow.svg", "38_filter_drop_shadow"),
+            ("39_filter_offset.svg", "39_filter_offset"),
+            ("40_filter_color_matrix_grayscale.svg", "40_filter_color_matrix_grayscale"),
+            ("41_filter_blend_multiply.svg", "41_filter_blend_multiply"),
+            ("42_filter_composite_in_out.svg", "42_filter_composite_in_out"),
+            ("43_filter_flood_merge.svg", "43_filter_flood_merge"),
+            ("44_filter_chain_shadow_blur.svg", "44_filter_chain_shadow_blur"),
+        ]
+        let ok = true
+        for i in 0..cases.len() {
+            if !check_fixture_parity(cases[i].0, cases[i].1, fonts) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "resvg parity: 15 mix-blend-modes, inline data:image/*, BFont text/tspan, and .svgz (11 fixtures)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let fonts = rp_load_test_fonts()
+        let cases: [(str, str); 11] = [
+            ("45_blend_multiply_screen_overlay.svg", "45_blend_multiply_screen_overlay"),
+            ("46_blend_darken_lighten_dodge_burn.svg", "46_blend_darken_lighten_dodge_burn"),
+            ("47_blend_hard_soft_diff_excl.svg", "47_blend_hard_soft_diff_excl"),
+            ("48_blend_hsl_hue_sat_color_lum.svg", "48_blend_hsl_hue_sat_color_lum"),
+            ("49_inline_image_png.svg", "49_inline_image_png"),
+            ("50_inline_image_scaled_clipped.svg", "50_inline_image_scaled_clipped"),
+            ("51_text_basic_inter.svg", "51_text_basic_inter"),
+            ("52_text_tspan_dx_dy_color.svg", "52_text_tspan_dx_dy_color"),
+            ("53_text_anchor_middle_end.svg", "53_text_anchor_middle_end"),
+            ("54_text_mono_jetbrains.svg", "54_text_mono_jetbrains"),
+            ("55_compressed_icon.svgz", "55_compressed_icon"),
+        ]
+        let ok = true
+        for i in 0..cases.len() {
+            if !check_fixture_parity(cases[i].0, cases[i].1, fonts) { ok = false }
+        }
+        assert ok
+    }
+}

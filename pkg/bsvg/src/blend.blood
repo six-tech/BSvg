@@ -1,0 +1,438 @@
+/// Premultiplied RGBA8 pixel helpers, Porter-Duff compositing, and all 15 CSS/SVG
+/// `mix-blend-mode` blend modes (W3C Compositing and Blending Level 1).
+namespace bsvg
+
+/// Exact rounded division by 255 for `x in 0..=65025`.
+@inline
+@overflow(wrap)
+pub fn div255(x: u32) -> u32 {
+    let t = x + 128u32
+    (t + (t >> 8u32)) >> 8u32
+}
+
+/// Converts straight RGBA8 (scaled by `opacity` in `[0, 1]`) to packed premultiplied `0xAABBGGRR`.
+@inline
+pub fn pack_premul(c: Rgba8, opacity: f64) -> u32 {
+    let op = if !(opacity >= 0.0) { 0.0 } else if opacity > 1.0 { 1.0 } else { opacity }
+    let a = (c.a.to_f64() * op + 0.5).to_i32().to_u8()
+    pack_premul_rgba(Rgba8 { r: c.r, g: c.g, b: c.b, a })
+}
+
+/// Converts straight `Rgba8` to packed premultiplied little-endian `0xAABBGGRR`
+/// matching `tiny-skia` `Color::from_rgba8` / `push_uniform_color`.
+@inline
+@overflow(wrap)
+pub fn pack_premul_rgba(c: Rgba8) -> u32 {
+    let a = c.a.to_u32()
+    if a == 0u32 { return 0u32 }
+    if a == 255u32 {
+        return c.r.to_u32() | (c.g.to_u32() << 8u32) | (c.b.to_u32() << 16u32) | 0xFF00_0000u32
+    }
+    let af = a.to_f32() / 255.0f32
+    let pr = ((c.r.to_f32() / 255.0f32) * af * 255.0f32 + 0.5f32).to_u32()
+    let pg = ((c.g.to_f32() / 255.0f32) * af * 255.0f32 + 0.5f32).to_u32()
+    let pb = ((c.b.to_f32() / 255.0f32) * af * 255.0f32 + 0.5f32).to_u32()
+    let rc = if pr > a { a } else { pr }
+    let gc = if pg > a { a } else { pg }
+    let bc = if pb > a { a } else { pb }
+    rc | (gc << 8u32) | (bc << 16u32) | (a << 24u32)
+}
+
+/// Scales a packed premultiplied pixel by `cov in 0..=255` (matching `tiny-skia` `lowp::div255`).
+@inline
+@overflow(wrap)
+pub fn scale_premul(px: u32, cov: u32) -> u32 {
+    let rb = px & 0x00FF_00FFu32
+    let ag = (px >> 8u32) & 0x00FF_00FFu32
+    let rb_o = ((rb * cov + 0x00FF_00FFu32) >> 8u32) & 0x00FF_00FFu32
+    let ag_o = ((ag * cov + 0x00FF_00FFu32) >> 8u32) & 0x00FF_00FFu32
+    rb_o | (ag_o << 8u32)
+}
+
+/// Exact `tiny-skia` `lowp::lerp(dst, src, cov) = ((dst*(255-cov) + src*cov) + 255) >> 8`
+/// used when blending an opaque solid color (`a == 255`) with partial AA coverage `cov`.
+@inline
+@overflow(wrap)
+pub fn blend_lerp_lowp(dst: u32, src: u32, cov: u32) -> u32 {
+    let inv = 255u32 - cov
+    let drb = dst & 0x00FF_00FFu32
+    let dag = (dst >> 8u32) & 0x00FF_00FFu32
+    let srb = src & 0x00FF_00FFu32
+    let sag = (src >> 8u32) & 0x00FF_00FFu32
+    let rb = ((drb * inv + srb * cov + 0x00FF_00FFu32) >> 8u32) & 0x00FF_00FFu32
+    let ag = ((dag * inv + sag * cov + 0x00FF_00FFu32) >> 8u32) & 0x00FF_00FFu32
+    rb | (ag << 8u32)
+}
+
+/// Porter-Duff SourceOver given `inv = 255 - (src >> 24)`.
+@inline
+@overflow(wrap)
+pub fn blend_over_inv(dst: u32, src: u32, inv: u32) -> u32 {
+    src + scale_premul(dst, inv)
+}
+
+/// Porter-Duff SourceOver for packed premultiplied `0xAABBGGRR` pixels.
+@inline
+@overflow(wrap)
+pub fn blend_over(dst: u32, src: u32) -> u32 {
+    let sa = src >> 24u32
+    if sa == 0u32 { return dst }
+    if sa == 255u32 { return src }
+    blend_over_inv(dst, src, 255u32 - sa)
+}
+
+/// Unpremultiplies one packed premultiplied `0xAABBGGRR` pixel to packed straight `0xAABBGGRR`
+/// matching `tiny-skia` `PremultipliedColorU8::demultiply`.
+@inline
+@overflow(wrap)
+pub fn unpremul_word(px: u32) -> u32 {
+    let a = px >> 24u32
+    if a == 0u32 || a == 255u32 { return px }
+    let r = (px & 0xFFu32).to_f64()
+    let g = ((px >> 8u32) & 0xFFu32).to_f64()
+    let b = ((px >> 16u32) & 0xFFu32).to_f64()
+    let af = a.to_f64() / 255.0
+    let ur = (r / af + 0.5).to_u32()
+    let ug = (g / af + 0.5).to_u32()
+    let ub = (b / af + 0.5).to_u32()
+    (if ur > 255u32 { 255u32 } else { ur })
+        | ((if ug > 255u32 { 255u32 } else { ug }) << 8u32)
+        | ((if ub > 255u32 { 255u32 } else { ub }) << 16u32)
+        | (a << 24u32)
+}
+
+/// Converts a premultiplied RGBA8 `Raster` to a straight-alpha RGBA8 byte vector.
+pub fn Raster.to_straight_rgba8(r: Raster) -> Vec<u8> {
+    let n = r.pixels.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    out.push_bytes(r.pixels.view_of())
+    unpremul_pixels_in_place(mut out)
+    out
+}
+
+/// Unpremultiplies packed RGBA8 pixels in place.
+@overflow(wrap)
+pub fn unpremul_pixels_in_place(mut pixels: Vec<u8>) {
+    let n = pixels.len()
+    let ps = pixels.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let px = std.bytes.load_u32_le(ps, i)
+        if px != 0u32 && (px >> 24u32) != 255u32 {
+            std.bytes.store_u32_le_slice(mut ps, i, unpremul_word(px))
+        }
+        i += 4
+    }
+}
+
+/// Blends premultiplied `src` onto premultiplied `dst` using any of the 16 `BlendMode`s.
+pub fn blend_pixel(dst: u32, src: u32, mode: BlendMode) -> u32 {
+    if mode is .SourceOver {
+        return blend_over(dst, src)
+    }
+    let sa_u = src >> 24u32
+    if sa_u == 0u32 { return dst }
+    let da_u = dst >> 24u32
+    if da_u == 0u32 { return src }
+
+    let inv255 = 1.0 / 255.0
+    let sr = (src & 0xFFu32).to_f64() * inv255
+    let sg = ((src >> 8u32) & 0xFFu32).to_f64() * inv255
+    let sb = ((src >> 16u32) & 0xFFu32).to_f64() * inv255
+    let sa = sa_u.to_f64() * inv255
+
+    let dr = (dst & 0xFFu32).to_f64() * inv255
+    let dg = ((dst >> 8u32) & 0xFFu32).to_f64() * inv255
+    let db = ((dst >> 16u32) & 0xFFu32).to_f64() * inv255
+    let da = da_u.to_f64() * inv255
+
+    // Unpremultiply to straight sRGB in [0, 1].
+    let csr = blend_clamp01(sr / sa)
+    let csg = blend_clamp01(sg / sa)
+    let csb = blend_clamp01(sb / sa)
+    let cbr = blend_clamp01(dr / da)
+    let cbg = blend_clamp01(dg / da)
+    let cbb = blend_clamp01(db / da)
+
+    let (br, bg, bb): (f64, f64, f64) = match mode {
+        .SourceOver => (csr, csg, csb)
+        .Multiply => (cbr * csr, cbg * csg, cbb * csb)
+        .Screen => (cbr + csr - cbr * csr, cbg + csg - cbg * csg, cbb + csb - cbb * csb)
+        .Overlay => (blend_hard_light(csr, cbr), blend_hard_light(csg, cbg), blend_hard_light(csb, cbb))
+        .Darken => (blend_min(cbr, csr), blend_min(cbg, csg), blend_min(cbb, csb))
+        .Lighten => (blend_max(cbr, csr), blend_max(cbg, csg), blend_max(cbb, csb))
+        .ColorDodge => (blend_color_dodge(cbr, csr), blend_color_dodge(cbg, csg), blend_color_dodge(cbb, csb))
+        .ColorBurn => (blend_color_burn(cbr, csr), blend_color_burn(cbg, csg), blend_color_burn(cbb, csb))
+        .HardLight => (blend_hard_light(cbr, csr), blend_hard_light(cbg, csg), blend_hard_light(cbb, csb))
+        .SoftLight => (blend_soft_light(cbr, csr), blend_soft_light(cbg, csg), blend_soft_light(cbb, csb))
+        .Difference => (std.f64.abs(cbr - csr), std.f64.abs(cbg - csg), std.f64.abs(cbb - csb))
+        .Exclusion => (cbr + csr - 2.0 * cbr * csr, cbg + csg - 2.0 * cbg * csg, cbb + csb - 2.0 * cbb * csb)
+        .Hue => blend_set_lum(blend_set_sat(csr, csg, csb, blend_sat(cbr, cbg, cbb)), blend_lum(cbr, cbg, cbb))
+        .Saturation => blend_set_lum(blend_set_sat(cbr, cbg, cbb, blend_sat(csr, csg, csb)), blend_lum(cbr, cbg, cbb))
+        .Color => blend_set_lum((csr, csg, csb), blend_lum(cbr, cbg, cbb))
+        .Luminosity => blend_set_lum((cbr, cbg, cbb), blend_lum(csr, csg, csb))
+    }
+
+    let oa = blend_clamp01(sa + da - sa * da)
+    let sada = sa * da
+    let one_m_da = 1.0 - da
+    let one_m_sa = 1.0 - sa
+    let or_ = blend_clamp01(one_m_da * sr + one_m_sa * dr + sada * br)
+    let og_ = blend_clamp01(one_m_da * sg + one_m_sa * dg + sada * bg)
+    let ob_ = blend_clamp01(one_m_da * sb + one_m_sa * db + sada * bb)
+
+    let ru = (or_ * 255.0 + 0.5).to_u32()
+    let gu = (og_ * 255.0 + 0.5).to_u32()
+    let bu = (ob_ * 255.0 + 0.5).to_u32()
+    let au = (oa * 255.0 + 0.5).to_u32()
+    // Ensure premultiplied invariant c <= a.
+    let rc = if ru > au { au } else { ru }
+    let gc = if gu > au { au } else { gu }
+    let bc = if bu > au { au } else { bu }
+    rc | (gc << 8u32) | (bc << 16u32) | (au << 24u32)
+}
+
+/// Composites a full premultiplied offscreen layer `src` onto `dst` with `opacity` and `mode`.
+pub fn composite_buffer_mode(
+    mut dst: Vec<u8>,
+    src: [u8],
+    opacity: f64,
+    mode: BlendMode,
+) {
+    let op = (blend_clamp01(opacity) * 255.0 + 0.5).to_i32().to_u32()
+    if op == 0u32 { return }
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let ds = dst.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let sp = std.bytes.load_u32_le(src, i)
+        if sp != 0u32 {
+            let scaled = if op == 255u32 { sp } else { scale_premul(sp, op) }
+            if scaled != 0u32 {
+                let dp = std.bytes.load_u32_le(ds, i)
+                let out = blend_pixel(dp, scaled, mode)
+                std.bytes.store_u32_le_slice(mut ds, i, out)
+            }
+        }
+        i += 4
+    }
+}
+
+/// Porter-Duff and arithmetic compositing operators for `feComposite`.
+@derive(Copy, std.Eq, std.Show)
+pub enum CompositeOp {
+    Over
+    In
+    Out
+    Atop
+    Xor
+    Lighter
+    Arithmetic { k1: f64, k2: f64, k3: f64, k4: f64 }
+}
+
+/// Scales a packed premultiplied pixel by `cov in 0..=255` using exact rounded `div255`.
+@inline
+@overflow(wrap)
+pub fn scale_premul_exact(px: u32, cov: u32) -> u32 {
+    let r = div255((px & 0xFFu32) * cov)
+    let g = div255(((px >> 8u32) & 0xFFu32) * cov)
+    let b = div255(((px >> 16u32) & 0xFFu32) * cov)
+    let a = div255((px >> 24u32) * cov)
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+/// Applies `op` to premultiplied pixel `src` (`in`) and `dst` (`in2`).
+pub fn composite_pixel_op(src: u32, dst: u32, op: CompositeOp) -> u32 {
+    let sa = src >> 24u32
+    let da = dst >> 24u32
+    match op {
+        .Over => {
+            if sa == 0u32 { dst } else if sa == 255u32 { src } else { blend_add_sat_rgba(src, scale_premul_exact(dst, 255u32 - sa)) }
+        }
+        .In => if da == 0u32 { 0u32 } else if da == 255u32 { src } else { scale_premul_exact(src, da) }
+        .Out => if da == 255u32 { 0u32 } else if da == 0u32 { src } else { scale_premul_exact(src, 255u32 - da) }
+        .Atop => {
+            let s_in = if da == 0u32 { 0u32 } else if da == 255u32 { src } else { scale_premul_exact(src, da) }
+            let d_out = if sa == 255u32 { 0u32 } else if sa == 0u32 { dst } else { scale_premul_exact(dst, 255u32 - sa) }
+            blend_add_sat_rgba(s_in, d_out)
+        }
+        .Xor => {
+            let s_out = if da == 255u32 { 0u32 } else if da == 0u32 { src } else { scale_premul_exact(src, 255u32 - da) }
+            let d_out = if sa == 255u32 { 0u32 } else if sa == 0u32 { dst } else { scale_premul_exact(dst, 255u32 - sa) }
+            blend_add_sat_rgba(s_out, d_out)
+        }
+        .Lighter => blend_add_sat_rgba(src, dst)
+        .Arithmetic { k1, k2, k3, k4 } => {
+            let inv = 1.0 / 255.0
+            let sr = (src & 0xFFu32).to_f64() * inv
+            let sg = ((src >> 8u32) & 0xFFu32).to_f64() * inv
+            let sb = ((src >> 16u32) & 0xFFu32).to_f64() * inv
+            let saf = sa.to_f64() * inv
+            let dr = (dst & 0xFFu32).to_f64() * inv
+            let dg = ((dst >> 8u32) & 0xFFu32).to_f64() * inv
+            let db = ((dst >> 16u32) & 0xFFu32).to_f64() * inv
+            let daf = da.to_f64() * inv
+            let oa = blend_clamp01(k1 * saf * daf + k2 * saf + k3 * daf + k4)
+            let or_ = blend_clamp01(k1 * sr * dr + k2 * sr + k3 * dr + k4)
+            let og_ = blend_clamp01(k1 * sg * dg + k2 * sg + k3 * dg + k4)
+            let ob_ = blend_clamp01(k1 * sb * db + k2 * sb + k3 * db + k4)
+            let au = (oa * 255.0 + 0.5).to_u32()
+            let ru = (or_ * 255.0 + 0.5).to_u32()
+            let gu = (og_ * 255.0 + 0.5).to_u32()
+            let bu = (ob_ * 255.0 + 0.5).to_u32()
+            let rc = if ru > au { au } else { ru }
+            let gc = if gu > au { au } else { gu }
+            let bc = if bu > au { au } else { bu }
+            rc | (gc << 8u32) | (bc << 16u32) | (au << 24u32)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn blend_add_sat_rgba(a: u32, b: u32) -> u32 {
+    let r = (a & 0xFFu32) + (b & 0xFFu32)
+    let g = ((a >> 8u32) & 0xFFu32) + ((b >> 8u32) & 0xFFu32)
+    let bl = ((a >> 16u32) & 0xFFu32) + ((b >> 16u32) & 0xFFu32)
+    let al = (a >> 24u32) + (b >> 24u32)
+    (if r > 255u32 { 255u32 } else { r })
+        | ((if g > 255u32 { 255u32 } else { g }) << 8u32)
+        | ((if bl > 255u32 { 255u32 } else { bl }) << 16u32)
+        | ((if al > 255u32 { 255u32 } else { al }) << 24u32)
+}
+
+@inline
+priv fn blend_clamp01(v: f64) -> f64 {
+    if !(v >= 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@inline
+priv fn blend_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline
+priv fn blend_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline
+priv fn blend_hard_light(cb: f64, cs: f64) -> f64 {
+    if cs <= 0.5 {
+        cb * (2.0 * cs)
+    } else {
+        let s = 2.0 * cs - 1.0
+        cb + s - cb * s
+    }
+}
+
+@inline
+priv fn blend_color_dodge(cb: f64, cs: f64) -> f64 {
+    if cb <= 0.0 {
+        0.0
+    } else if cs >= 1.0 {
+        1.0
+    } else {
+        let v = cb / (1.0 - cs)
+        if v > 1.0 { 1.0 } else { v }
+    }
+}
+
+@inline
+priv fn blend_color_burn(cb: f64, cs: f64) -> f64 {
+    if cb >= 1.0 {
+        1.0
+    } else if cs <= 0.0 {
+        0.0
+    } else {
+        let v = (1.0 - cb) / cs
+        1.0 - (if v > 1.0 { 1.0 } else { v })
+    }
+}
+
+@inline
+priv fn blend_soft_light(cb: f64, cs: f64) -> f64 {
+    if cs <= 0.5 {
+        cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+    } else {
+        let d = if cb <= 0.25 {
+            ((16.0 * cb - 12.0) * cb + 4.0) * cb
+        } else {
+            std.f64.sqrt(cb)
+        }
+        cb + (2.0 * cs - 1.0) * (d - cb)
+    }
+}
+
+@inline
+priv fn blend_lum(r: f64, g: f64, b: f64) -> f64 {
+    0.3 * r + 0.59 * g + 0.11 * b
+}
+
+@inline
+priv fn blend_sat(r: f64, g: f64, b: f64) -> f64 {
+    blend_max(r, blend_max(g, b)) - blend_min(r, blend_min(g, b))
+}
+
+priv fn blend_clip_color(r_in: f64, g_in: f64, b_in: f64) -> (f64, f64, f64) {
+    let l = blend_lum(r_in, g_in, b_in)
+    let n = blend_min(r_in, blend_min(g_in, b_in))
+    let x = blend_max(r_in, blend_max(g_in, b_in))
+    let r = r_in; let g = g_in; let b = b_in
+    if n < 0.0 {
+        let denom = l - n
+        if denom > 1e-12 {
+            r = l + ((r - l) * l) / denom
+            g = l + ((g - l) * l) / denom
+            b = l + ((b - l) * l) / denom
+        }
+    }
+    if x > 1.0 {
+        let denom = x - l
+        if denom > 1e-12 {
+            r = l + ((r - l) * (1.0 - l)) / denom
+            g = l + ((g - l) * (1.0 - l)) / denom
+            b = l + ((b - l) * (1.0 - l)) / denom
+        }
+    }
+    (blend_clamp01(r), blend_clamp01(g), blend_clamp01(b))
+}
+
+priv fn blend_set_lum(rgb: (f64, f64, f64), l: f64) -> (f64, f64, f64) {
+    let d = l - blend_lum(rgb.0, rgb.1, rgb.2)
+    blend_clip_color(rgb.0 + d, rgb.1 + d, rgb.2 + d)
+}
+
+priv fn blend_set_sat(r: f64, g: f64, b: f64, s: f64) -> (f64, f64, f64) {
+    // Identify min, mid, max channels via direct comparisons.
+    if r <= g && r <= b {
+        if g <= b {
+            let (n, m, x) = blend_set_sat_sorted(r, g, b, s)
+            (n, m, x)
+        } else {
+            let (n, m, x) = blend_set_sat_sorted(r, b, g, s)
+            (n, x, m)
+        }
+    } else if g <= r && g <= b {
+        if r <= b {
+            let (n, m, x) = blend_set_sat_sorted(g, r, b, s)
+            (m, n, x)
+        } else {
+            let (n, m, x) = blend_set_sat_sorted(g, b, r, s)
+            (x, n, m)
+        }
+    } else {
+        if r <= g {
+            let (n, m, x) = blend_set_sat_sorted(b, r, g, s)
+            (m, x, n)
+        } else {
+            let (n, m, x) = blend_set_sat_sorted(b, g, r, s)
+            (x, m, n)
+        }
+    }
+}
+
+@inline
+priv fn blend_set_sat_sorted(cmin: f64, cmid: f64, cmax: f64, s: f64) -> (f64, f64, f64) {
+    if cmax > cmin {
+        (0.0, ((cmid - cmin) * s) / (cmax - cmin), s)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+}

@@ -1,0 +1,800 @@
+/// 2D affine transforms, SVG path `d` parser (W3C F.6.5/F.6.6 elliptical arcs),
+/// basic shape path builders, and exact bounding boxes.
+namespace bsvg
+
+priv const MAX_PATH_COMMANDS: u64 = 1_048_576
+priv const PATH_COMMAND_RESERVE: u64 = 8
+priv const PATH_KAPPA: f64 = 0.5522847498307936
+
+/// Internal `f64` 2D affine transform `[a c e; b d f; 0 0 1]`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Transform64 {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+/// 2D point in `f64`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Pt64 {
+    pub x: f64
+    pub y: f64
+}
+
+/// Axis-aligned bounding box in `f64`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Rect64 {
+    pub valid: bool
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+/// One internal `f64` path segment command.
+@derive(Copy, std.Eq, std.Show)
+pub enum PathCmd {
+    Move { x: f64, y: f64 }
+    Line { x: f64, y: f64 }
+    Quad { cx: f64, cy: f64, x: f64, y: f64 }
+    Cubic { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 }
+    Close
+}
+
+/// Reusable vector path buffer.
+pub struct PathBuf {
+    pub cmds: Vec<PathCmd>
+}
+
+pub fn path_buf_new(cap: u64) -> PathBuf {
+    PathBuf { cmds: Vec.with_capacity<PathCmd>(cap) }
+}
+
+@inline
+pub fn PathBuf.clear(mut p: PathBuf) { p.cmds.clear() }
+
+@inline
+pub fn PathBuf.is_empty(p: PathBuf) -> bool { p.cmds.is_empty() }
+
+@inline
+pub fn PathBuf.move_to(mut p: PathBuf, x: f64, y: f64) { p.cmds.push(.Move { x, y }) }
+
+@inline
+pub fn PathBuf.line_to(mut p: PathBuf, x: f64, y: f64) { p.cmds.push(.Line { x, y }) }
+
+@inline
+pub fn PathBuf.quad_to(mut p: PathBuf, cx: f64, cy: f64, x: f64, y: f64) { p.cmds.push(.Quad { cx, cy, x, y }) }
+
+@inline
+pub fn PathBuf.cubic_to(mut p: PathBuf, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+    p.cmds.push(.Cubic { c1x, c1y, c2x, c2y, x, y })
+}
+
+@inline
+pub fn PathBuf.close(mut p: PathBuf) { p.cmds.push(.Close) }
+
+/// Converts `Transform64` to public `Transform2D`.
+@inline
+pub fn Transform64.to_f32(t: Transform64) -> Transform2D {
+    Transform2D {
+        a: t.a.to_f32(),
+        b: t.b.to_f32(),
+        c: t.c.to_f32(),
+        d: t.d.to_f32(),
+        e: t.e.to_f32(),
+        f: t.f.to_f32(),
+    }
+}
+
+pub fn tf64_identity() -> Transform64 {
+    Transform64 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+pub fn tf64_translate(tx: f64, ty: f64) -> Transform64 {
+    Transform64 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+}
+
+pub fn tf64_scale(sx: f64, sy: f64) -> Transform64 {
+    Transform64 { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+}
+
+pub fn tf64_rotate_deg(deg: f64) -> Transform64 {
+    let rad = deg * (std.f64.PI / 180.0)
+    let cs = std.f64.cos(rad)
+    let sn = std.f64.sin(rad)
+    Transform64 { a: cs, b: sn, c: -sn, d: cs, e: 0.0, f: 0.0 }
+}
+
+pub fn tf64_skew_x_deg(deg: f64) -> Transform64 {
+    Transform64 { a: 1.0, b: 0.0, c: std.f64.tan(deg * (std.f64.PI / 180.0)), d: 1.0, e: 0.0, f: 0.0 }
+}
+
+pub fn tf64_skew_y_deg(deg: f64) -> Transform64 {
+    Transform64 { a: 1.0, b: std.f64.tan(deg * (std.f64.PI / 180.0)), c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+@inline
+pub fn tf64_mul(o: Transform64, i: Transform64) -> Transform64 {
+    Transform64 {
+        a: o.a * i.a + o.c * i.b,
+        b: o.b * i.a + o.d * i.b,
+        c: o.a * i.c + o.c * i.d,
+        d: o.b * i.c + o.d * i.d,
+        e: o.a * i.e + o.c * i.f + o.e,
+        f: o.b * i.e + o.d * i.f + o.f,
+    }
+}
+
+@inline
+pub fn Transform64.apply(t: Transform64, x: f64, y: f64) -> Pt64 {
+    Pt64 { x: t.a * x + t.c * y + t.e, y: t.b * x + t.d * y + t.f }
+}
+
+@inline
+pub fn Transform64.is_finite(t: Transform64) -> bool {
+    t.a.is_finite() && t.b.is_finite() && t.c.is_finite()
+        && t.d.is_finite() && t.e.is_finite() && t.f.is_finite()
+}
+
+@inline
+pub fn Transform64.is_identity(t: Transform64) -> bool {
+    t.a == 1.0 && t.b == 0.0 && t.c == 0.0 && t.d == 1.0 && t.e == 0.0 && t.f == 0.0
+}
+
+pub fn Transform64.invert(t: Transform64) -> Option<Transform64> {
+    if !t.is_finite() { return .None }
+    let det = t.a * t.d - t.b * t.c
+    if !det.is_finite() || std.f64.abs(det) < 1e-18 { return .None }
+    let inv = 1.0 / det
+    let res = Transform64 {
+        a: t.d * inv,
+        b: -t.b * inv,
+        c: -t.c * inv,
+        d: t.a * inv,
+        e: (t.c * t.f - t.d * t.e) * inv,
+        f: (t.b * t.e - t.a * t.f) * inv,
+    }
+    if res.is_finite() { .Some(res) } else { .None }
+}
+
+pub fn Transform64.get_scale(t: Transform64) -> (f64, f64) {
+    let sx = std.f64.sqrt(t.a * t.a + t.b * t.b)
+    let sy = std.f64.sqrt(t.c * t.c + t.d * t.d)
+    (if sx.is_finite() { sx } else { 1.0 }, if sy.is_finite() { sy } else { 1.0 })
+}
+
+pub fn Transform64.max_scale(t: Transform64) -> f64 {
+    let (sx, sy) = t.get_scale()
+    let m = if sx > sy { sx } else { sy }
+    if m < 1e-6 { 1e-6 } else { m }
+}
+
+/// Parses an SVG `transform="..."` attribute list left-to-right.
+pub fn parse_transform64(data: [u8], span: ByteSpan) -> Transform64 {
+    let out = tf64_identity()
+    let i = span.start.to_u64()
+    let end = span.end.to_u64()
+    if end > data.len() { end = data.len() }
+    while i < end {
+        i = path_skip_ws_comma(data, i, end)
+        if i >= end { break }
+        let ns = i
+        while i < end && ((data[i] >= 'a' && data[i] <= 'z') || (data[i] >= 'A' && data[i] <= 'Z')) {
+            i += 1
+        }
+        let name = data[ns..i]
+        i = path_skip_ws(data, i, end)
+        if i >= end || data[i] != '(' { return tf64_identity() }
+        let open = i + 1
+        let close = std.bytes.find_byte(data, open, end, ')')
+        if close >= end { return tf64_identity() }
+        let args: [f64; 6] = [0.0; 6]
+        let count: u64 = 0
+        let p = path_skip_ws(data, open, close)
+        while p < close {
+            if count >= 6 { return tf64_identity() }
+            let .Some((v, next)) = css_parse_f64_at(data, p, close) else { return tf64_identity() }
+            if !v.is_finite() { return tf64_identity() }
+            args[count] = v
+            count += 1
+            p = path_skip_ws(data, next, close)
+            if p >= close { break }
+            if data[p] == ',' {
+                p = path_skip_ws(data, p + 1, close)
+                if p >= close { return tf64_identity() }
+            }
+        }
+        let next_tf = if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "translate") && (count == 1 || count == 2) {
+            tf64_translate(args[0], if count == 2 { args[1] } else { 0.0 })
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "scale") && (count == 1 || count == 2) {
+            tf64_scale(args[0], if count == 2 { args[1] } else { args[0] })
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "rotate") && (count == 1 || count == 3) {
+            if count == 3 {
+                tf64_mul(tf64_mul(tf64_translate(args[1], args[2]), tf64_rotate_deg(args[0])), tf64_translate(-args[1], -args[2]))
+            } else {
+                tf64_rotate_deg(args[0])
+            }
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "skewx") && count == 1 {
+            tf64_skew_x_deg(args[0])
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "skewy") && count == 1 {
+            tf64_skew_y_deg(args[0])
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "matrix") && count == 6 {
+            Transform64 { a: args[0], b: args[1], c: args[2], d: args[3], e: args[4], f: args[5] }
+        } else {
+            return tf64_identity()
+        }
+        if !next_tf.is_finite() { return tf64_identity() }
+        let composed = tf64_mul(out, next_tf)
+        if !composed.is_finite() { return tf64_identity() }
+        out = composed
+        i = close + 1
+    }
+    out
+}
+
+pub fn rect64_empty() -> Rect64 {
+    Rect64 { valid: false, min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+}
+
+@inline
+pub fn rect64_include(mut r: Rect64, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() { return }
+    if !r.valid {
+        r.valid = true
+        r.min_x = x; r.min_y = y; r.max_x = x; r.max_y = y
+    } else {
+        if x < r.min_x { r.min_x = x }
+        if y < r.min_y { r.min_y = y }
+        if x > r.max_x { r.max_x = x }
+        if y > r.max_y { r.max_y = y }
+    }
+}
+
+pub fn rect64_union(mut dst: Rect64, src: Rect64) {
+    if !src.valid { return }
+    rect64_include(mut dst, src.min_x, src.min_y)
+    rect64_include(mut dst, src.max_x, src.max_y)
+}
+
+pub fn rect64_transform(r: Rect64, tf: Transform64) -> Rect64 {
+    let out = rect64_empty()
+    if !r.valid || !tf.is_finite() { return out }
+    let p0 = tf.apply(r.min_x, r.min_y)
+    let p1 = tf.apply(r.max_x, r.min_y)
+    let p2 = tf.apply(r.max_x, r.max_y)
+    let p3 = tf.apply(r.min_x, r.max_y)
+    rect64_include(mut out, p0.x, p0.y)
+    rect64_include(mut out, p1.x, p1.y)
+    rect64_include(mut out, p2.x, p2.y)
+    rect64_include(mut out, p3.x, p3.y)
+    out
+}
+
+/// Computes exact tight bounding box of `path` (solving quadratic/cubic extrema).
+pub fn path_tight_bbox(path: PathBuf) -> Rect64 {
+    path_tight_bbox_transformed(path, tf64_identity())
+}
+
+/// Computes exact tight bounding box of `path` transformed by `tf`.
+pub fn path_tight_bbox_transformed(path: PathBuf, tf: Transform64) -> Rect64 {
+    let out = rect64_empty()
+    let cx = 0.0; let cy = 0.0
+    let sx = 0.0; let sy = 0.0
+    let has = false
+    for i in 0..path.cmds.len() {
+        match path.cmds[i] {
+            .Move { x, y } => {
+                let p = tf.apply(x, y)
+                rect64_include(mut out, p.x, p.y)
+                cx = p.x; cy = p.y; sx = p.x; sy = p.y; has = true
+            }
+            .Line { x, y } => {
+                let p = tf.apply(x, y)
+                rect64_include(mut out, p.x, p.y)
+                cx = p.x; cy = p.y
+            }
+            .Quad { cx: qx, cy: qy, x, y } => {
+                let q = tf.apply(qx, qy)
+                let e = tf.apply(x, y)
+                rect64_include(mut out, e.x, e.y)
+                if has {
+                    path_include_quad_extrema(mut out, cx, cy, q.x, q.y, e.x, e.y)
+                }
+                cx = e.x; cy = e.y
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let p1 = tf.apply(c1x, c1y)
+                let p2 = tf.apply(c2x, c2y)
+                let p3 = tf.apply(x, y)
+                rect64_include(mut out, p3.x, p3.y)
+                if has {
+                    path_include_cubic_extrema(mut out, cx, cy, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y)
+                }
+                cx = p3.x; cy = p3.y
+            }
+            .Close => {
+                cx = sx; cy = sy
+            }
+        }
+    }
+    out
+}
+
+priv fn path_include_quad_extrema(mut r: Rect64, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64) {
+    let dx = x0 - 2.0 * x1 + x2
+    if std.f64.abs(dx) > 1e-12 {
+        let t = (x0 - x1) / dx
+        if t > 0.0 && t < 1.0 {
+            let u = 1.0 - t
+            rect64_include(mut r, u * u * x0 + 2.0 * u * t * x1 + t * t * x2, u * u * y0 + 2.0 * u * t * y1 + t * t * y2)
+        }
+    }
+    let dy = y0 - 2.0 * y1 + y2
+    if std.f64.abs(dy) > 1e-12 {
+        let t = (y0 - y1) / dy
+        if t > 0.0 && t < 1.0 {
+            let u = 1.0 - t
+            rect64_include(mut r, u * u * x0 + 2.0 * u * t * x1 + t * t * x2, u * u * y0 + 2.0 * u * t * y1 + t * t * y2)
+        }
+    }
+}
+
+priv fn path_include_cubic_axis(mut r: Rect64, p0: f64, p1: f64, p2: f64, p3: f64, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3
+    let b = 2.0 * (p0 - 2.0 * p1 + p2)
+    let c = p1 - p0
+    if std.f64.abs(a) < 1e-12 {
+        if std.f64.abs(b) > 1e-12 {
+            let t = -c / b
+            if t > 0.0 && t < 1.0 { path_eval_cubic_into(mut r, t, x0, y0, x1, y1, x2, y2, x3, y3) }
+        }
+        return
+    }
+    let disc = b * b - 4.0 * a * c
+    if disc < 0.0 { return }
+    let s = std.f64.sqrt(disc)
+    let t1 = (-b - s) / (2.0 * a)
+    let t2 = (-b + s) / (2.0 * a)
+    if t1 > 0.0 && t1 < 1.0 { path_eval_cubic_into(mut r, t1, x0, y0, x1, y1, x2, y2, x3, y3) }
+    if t2 > 0.0 && t2 < 1.0 { path_eval_cubic_into(mut r, t2, x0, y0, x1, y1, x2, y2, x3, y3) }
+}
+
+priv fn path_eval_cubic_into(mut r: Rect64, t: f64, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    let u = 1.0 - t
+    let u2 = u * u
+    let t2 = t * t
+    let x = u2 * u * x0 + 3.0 * u2 * t * x1 + 3.0 * u * t2 * x2 + t2 * t * x3
+    let y = u2 * u * y0 + 3.0 * u2 * t * y1 + 3.0 * u * t2 * y2 + t2 * t * y3
+    rect64_include(mut r, x, y)
+}
+
+priv fn path_include_cubic_extrema(mut r: Rect64, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    path_include_cubic_axis(mut r, x0, x1, x2, x3, x0, y0, x1, y1, x2, y2, x3, y3)
+    path_include_cubic_axis(mut r, y0, y1, y2, y3, x0, y0, x1, y1, x2, y2, x3, y3)
+}
+
+/// Builds a shape's vector path for `<path>`, `<rect>`, `<circle>`, `<ellipse>`, `<line>`,
+/// `<polyline>`, or `<polygon>`. Returns `true` if `node_id` is a shape element with commands.
+pub fn build_shape_path(
+    doc: SvgDocument,
+    node_id: u32,
+    vp_w: f64,
+    vp_h: f64,
+    font_size: f64,
+    mut out: PathBuf,
+) -> bool {
+    out.clear()
+    let node = doc.nodes[node_id.to_u64()]
+    let buf = doc.buf.view_of()
+    let vp_diag = std.f64.sqrt((vp_w * vp_w + vp_h * vp_h) * 0.5)
+    match node.tag {
+        .Path => {
+            if doc.attr(node_id, "d") is .Some(sp) {
+                parse_path_d(buf, sp, mut out)
+            }
+            !out.is_empty()
+        }
+        .Rect => {
+            let x = if doc.attr(node_id, "x") is .Some(sp) { parse_length_px(buf, sp, vp_w, font_size, 0.0) } else { 0.0 }
+            let y = if doc.attr(node_id, "y") is .Some(sp) { parse_length_px(buf, sp, vp_h, font_size, 0.0) } else { 0.0 }
+            let w = if doc.attr(node_id, "width") is .Some(sp) { parse_length_px(buf, sp, vp_w, font_size, 0.0) } else { 0.0 }
+            let h = if doc.attr(node_id, "height") is .Some(sp) { parse_length_px(buf, sp, vp_h, font_size, 0.0) } else { 0.0 }
+            let has_rx = doc.attr(node_id, "rx") is .Some(_)
+            let has_ry = doc.attr(node_id, "ry") is .Some(_)
+            let rx = if doc.attr(node_id, "rx") is .Some(sp) { parse_length_px(buf, sp, vp_w, font_size, 0.0) } else { 0.0 }
+            let ry = if doc.attr(node_id, "ry") is .Some(sp) { parse_length_px(buf, sp, vp_h, font_size, 0.0) } else { 0.0 }
+            if has_rx && !has_ry { ry = rx }
+            if has_ry && !has_rx { rx = ry }
+            build_rect_path(mut out, x, y, w, h, rx, ry)
+            !out.is_empty()
+        }
+        .Circle => {
+            let cx = if doc.attr(node_id, "cx") is .Some(sp) { parse_length_px(buf, sp, vp_w, font_size, 0.0) } else { 0.0 }
+            let cy = if doc.attr(node_id, "cy") is .Some(sp) { parse_length_px(buf, sp, vp_h, font_size, 0.0) } else { 0.0 }
+            let r = if doc.attr(node_id, "r") is .Some(sp) { parse_length_px(buf, sp, vp_diag, font_size, 0.0) } else { 0.0 }
+            build_ellipse_path(mut out, cx, cy, r, r)
+            !out.is_empty()
+        }
+        .Ellipse => {
+            let cx = if doc.attr(node_id, "cx") is .Some(sp) { parse_length_px(buf, sp, vp_w, font_size, 0.0) } else { 0.0 }
+            let cy = if doc.attr(node_id, "cy") is .Some(sp) { parse_length_px(buf, sp, vp_h, font_size, 0.0) } else { 0.0 }
+            let rx = if doc.attr(node_id, "rx") is .Some(sp) { parse_length_px(buf, sp, vp_w, font_size, 0.0) } else { 0.0 }
+            let ry = if doc.attr(node_id, "ry") is .Some(sp) { parse_length_px(buf, sp, vp_h, font_size, 0.0) } else { 0.0 }
+            build_ellipse_path(mut out, cx, cy, rx, ry)
+            !out.is_empty()
+        }
+        .Line => {
+            let x1 = if doc.attr(node_id, "x1") is .Some(sp) { parse_length_px(buf, sp, vp_w, font_size, 0.0) } else { 0.0 }
+            let y1 = if doc.attr(node_id, "y1") is .Some(sp) { parse_length_px(buf, sp, vp_h, font_size, 0.0) } else { 0.0 }
+            let x2 = if doc.attr(node_id, "x2") is .Some(sp) { parse_length_px(buf, sp, vp_w, font_size, 0.0) } else { 0.0 }
+            let y2 = if doc.attr(node_id, "y2") is .Some(sp) { parse_length_px(buf, sp, vp_h, font_size, 0.0) } else { 0.0 }
+            out.move_to(x1, y1)
+            out.line_to(x2, y2)
+            true
+        }
+        .Polyline => {
+            if doc.attr(node_id, "points") is .Some(sp) {
+                build_points_path(buf, sp, false, mut out)
+            }
+            !out.is_empty()
+        }
+        .Polygon => {
+            if doc.attr(node_id, "points") is .Some(sp) {
+                build_points_path(buf, sp, true, mut out)
+            }
+            !out.is_empty()
+        }
+        _ => false
+    }
+}
+
+/// Parses an SVG 1.1 path `d` attribute into `out` (cleared first).
+@overflow(wrap)
+pub fn parse_path_d(data: [u8], span: ByteSpan, mut out: PathBuf) {
+    out.clear()
+    let i = span.start.to_u64()
+    let end = span.end.to_u64()
+    if end > data.len() { end = data.len() }
+    let cmd: u8 = 0
+    let cx: f64 = 0.0; let cy: f64 = 0.0
+    let sx: f64 = 0.0; let sy: f64 = 0.0
+    let prev_cpx: f64 = 0.0; let prev_cpy: f64 = 0.0
+    let prev_kind: u8 = 0
+    let after_close = false
+
+    while i < end && out.cmds.len() < MAX_PATH_COMMANDS - PATH_COMMAND_RESERVE {
+        i = path_skip_ws_comma(data, i, end)
+        if i >= end { break }
+        if path_is_cmd_letter(data[i]) {
+            cmd = data[i]
+            i += 1
+        } else if cmd == 0 {
+            break
+        }
+
+        if cmd == 'Z' || cmd == 'z' {
+            if out.cmds.is_empty() || !(out.cmds[out.cmds.len() - 1] is .Close) { out.close() }
+            cx = sx; cy = sy
+            prev_kind = 0; cmd = 0; after_close = true
+        } else if cmd == 'M' || cmd == 'm' {
+            let rel = cmd == 'm'
+            let .Some((nx, ny)) = path_read_pt(data, mut i, end, rel, cx, cy) else { break }
+            cmd = if rel { 'l' } else { 'L' }
+            if !nx.is_finite() || !ny.is_finite() { break }
+            cx = nx; cy = ny; sx = nx; sy = ny
+            after_close = false
+            out.move_to(cx, cy)
+            prev_kind = 0
+        } else if cmd == 'L' || cmd == 'l' {
+            let .Some((nx, ny)) = path_read_pt(data, mut i, end, cmd == 'l', cx, cy) else { break }
+            if !nx.is_finite() || !ny.is_finite() { break }
+            cx = nx; cy = ny
+            path_resume_subpath(mut out, mut after_close, sx, sy)
+            out.line_to(cx, cy)
+            prev_kind = 0
+        } else if cmd == 'H' || cmd == 'h' || cmd == 'V' || cmd == 'v' {
+            let .Some((pv, next_i)) = path_read_num(data, i, end) else { break }
+            i = next_i
+            let is_h = cmd == 'H' || cmd == 'h'
+            let nv = if cmd == 'h' { cx + pv } else if cmd == 'v' { cy + pv } else { pv }
+            if !nv.is_finite() { break }
+            if is_h { cx = nv } else { cy = nv }
+            path_resume_subpath(mut out, mut after_close, sx, sy)
+            out.line_to(cx, cy)
+            prev_kind = 0
+        } else if cmd == 'C' || cmd == 'c' || cmd == 'S' || cmd == 's' {
+            let rel = cmd == 'c' || cmd == 's'
+            let (x1, y1) = if cmd == 'C' || cmd == 'c' {
+                let .Some(p1) = path_read_pt(data, mut i, end, rel, cx, cy) else { break }
+                p1
+            } else {
+                path_reflect_pt(prev_kind == 1, cx, cy, prev_cpx, prev_cpy)
+            }
+            let .Some((x2, y2)) = path_read_pt(data, mut i, end, rel, cx, cy) else { break }
+            let .Some((nx, ny)) = path_read_pt(data, mut i, end, rel, cx, cy) else { break }
+            if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() || !nx.is_finite() || !ny.is_finite() { break }
+            path_resume_subpath(mut out, mut after_close, sx, sy)
+            out.cubic_to(x1, y1, x2, y2, nx, ny)
+            prev_cpx = x2; prev_cpy = y2; prev_kind = 1
+            cx = nx; cy = ny
+        } else if cmd == 'Q' || cmd == 'q' || cmd == 'T' || cmd == 't' {
+            let rel = cmd == 'q' || cmd == 't'
+            let (qx, qy) = if cmd == 'Q' || cmd == 'q' {
+                let .Some(p1) = path_read_pt(data, mut i, end, rel, cx, cy) else { break }
+                p1
+            } else {
+                path_reflect_pt(prev_kind == 2, cx, cy, prev_cpx, prev_cpy)
+            }
+            let .Some((nx, ny)) = path_read_pt(data, mut i, end, rel, cx, cy) else { break }
+            if !qx.is_finite() || !qy.is_finite() || !nx.is_finite() || !ny.is_finite() { break }
+            path_resume_subpath(mut out, mut after_close, sx, sy)
+            out.quad_to(qx, qy, nx, ny)
+            prev_cpx = qx; prev_cpy = qy; prev_kind = 2
+            cx = nx; cy = ny
+        } else if cmd == 'A' || cmd == 'a' {
+            let .Some((rx, i1)) = path_read_num(data, i, end) else { break }
+            let .Some((ry, i2)) = path_read_num(data, i1, end) else { break }
+            let .Some((rot, i3)) = path_read_num(data, i2, end) else { break }
+            let .Some((large, i4)) = path_read_flag(data, i3, end) else { break }
+            let .Some((sweep, i5)) = path_read_flag(data, i4, end) else { break }
+            i = i5
+            let .Some((nx, ny)) = path_read_pt(data, mut i, end, cmd == 'a', cx, cy) else { break }
+            if !nx.is_finite() || !ny.is_finite() { break }
+            path_resume_subpath(mut out, mut after_close, sx, sy)
+            path_arc_to_cubics(mut out, cx, cy, rx, ry, rot, large, sweep, nx, ny)
+            prev_kind = 0
+            cx = nx; cy = ny
+        } else {
+            break
+        }
+    }
+}
+
+pub fn build_rect_path(mut out: PathBuf, x: f64, y: f64, w: f64, h: f64, rx_in: f64, ry_in: f64) {
+    out.clear()
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { return }
+    let rx = path_clamp(rx_in, 0.0, w * 0.5)
+    let ry = path_clamp(ry_in, 0.0, h * 0.5)
+    if rx <= 1e-9 || ry <= 1e-9 {
+        out.move_to(x, y)
+        out.line_to(x + w, y)
+        out.line_to(x + w, y + h)
+        out.line_to(x, y + h)
+        out.close()
+        return
+    }
+    let kx = rx * PATH_KAPPA
+    let ky = ry * PATH_KAPPA
+    out.move_to(x + rx, y)
+    out.line_to(x + w - rx, y)
+    out.cubic_to(x + w - rx + kx, y, x + w, y + ry - ky, x + w, y + ry)
+    out.line_to(x + w, y + h - ry)
+    out.cubic_to(x + w, y + h - ry + ky, x + w - rx + kx, y + h, x + w - rx, y + h)
+    out.line_to(x + rx, y + h)
+    out.cubic_to(x + rx - kx, y + h, x, y + h - ry + ky, x, y + h - ry)
+    out.line_to(x, y + ry)
+    out.cubic_to(x, y + ry - ky, x + rx - kx, y, x + rx, y)
+    out.close()
+}
+
+pub fn build_ellipse_path(mut out: PathBuf, cx: f64, cy: f64, rx: f64, ry: f64) {
+    out.clear()
+    if !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 { return }
+    let kx = rx * PATH_KAPPA
+    let ky = ry * PATH_KAPPA
+    out.move_to(cx + rx, cy)
+    out.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    out.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    out.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    out.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    out.close()
+}
+
+pub fn build_points_path(data: [u8], span: ByteSpan, closed: bool, mut out: PathBuf) {
+    out.clear()
+    let i = span.start.to_u64()
+    let end = span.end.to_u64()
+    if end > data.len() { end = data.len() }
+    let first = true
+    while i < end && out.cmds.len() < MAX_PATH_COMMANDS - PATH_COMMAND_RESERVE {
+        let .Some((px, i1)) = path_read_num(data, i, end) else { break }
+        let .Some((py, i2)) = path_read_num(data, i1, end) else { break }
+        i = i2
+        if first {
+            out.move_to(px, py)
+            first = false
+        } else {
+            out.line_to(px, py)
+        }
+    }
+    if !first && closed { out.close() }
+}
+
+/// Converts internal `PathBuf` (transformed by `tf`) into public `Vec<bfont.PathOp>`.
+pub fn path_buf_to_bfont_ops(path: PathBuf, tf: Transform64, mut out: Vec<bfont.PathOp>) {
+    for i in 0..path.cmds.len() {
+        match path.cmds[i] {
+            .Move { x, y } => {
+                let p = tf.apply(x, y)
+                out.push(.MoveTo { x: p.x.to_f32(), y: p.y.to_f32() })
+            }
+            .Line { x, y } => {
+                let p = tf.apply(x, y)
+                out.push(.LineTo { x: p.x.to_f32(), y: p.y.to_f32() })
+            }
+            .Quad { cx, cy, x, y } => {
+                let c = tf.apply(cx, cy)
+                let p = tf.apply(x, y)
+                out.push(.QuadTo { cx: c.x.to_f32(), cy: c.y.to_f32(), x: p.x.to_f32(), y: p.y.to_f32() })
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let c1 = tf.apply(c1x, c1y)
+                let c2 = tf.apply(c2x, c2y)
+                let p = tf.apply(x, y)
+                out.push(.CubicTo {
+                    c1x: c1.x.to_f32(),
+                    c1y: c1.y.to_f32(),
+                    c2x: c2.x.to_f32(),
+                    c2y: c2.y.to_f32(),
+                    x: p.x.to_f32(),
+                    y: p.y.to_f32(),
+                })
+            }
+            .Close => out.push(.Close)
+        }
+    }
+}
+
+// --- Internal path helpers ---
+
+@inline
+priv fn path_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+priv fn path_skip_ws(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && dom_is_ws(data[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn path_skip_ws_comma(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && dom_is_ws(data[i]) { i += 1 }
+    if i < end && data[i] == ',' {
+        i += 1
+        while i < end && dom_is_ws(data[i]) { i += 1 }
+    }
+    i
+}
+
+@inline
+priv fn path_read_num(data: [u8], pos: u64, end: u64) -> Option<(f64, u64)> {
+    css_parse_f64_at(data, path_skip_ws_comma(data, pos, end), end)
+}
+
+@inline
+priv fn path_read_flag(data: [u8], pos: u64, end: u64) -> Option<(bool, u64)> {
+    let i = path_skip_ws_comma(data, pos, end)
+    if i >= end { return .None }
+    if data[i] == '0' { .Some((false, i + 1)) }
+    else if data[i] == '1' { .Some((true, i + 1)) }
+    else { .None }
+}
+
+@inline
+priv fn path_is_cmd_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+@inline
+priv fn path_read_pt(data: [u8], mut i: u64, end: u64, rel: bool, cx: f64, cy: f64) -> Option<(f64, f64)> {
+    let .Some((px, i1)) = path_read_num(data, i, end) else { return .None }
+    let .Some((py, i2)) = path_read_num(data, i1, end) else { return .None }
+    i = i2
+    .Some((if rel { cx + px } else { px }, if rel { cy + py } else { py }))
+}
+
+@inline
+priv fn path_reflect_pt(active: bool, cx: f64, cy: f64, px: f64, py: f64) -> (f64, f64) {
+    if active { (2.0 * cx - px, 2.0 * cy - py) } else { (cx, cy) }
+}
+
+@inline
+priv fn path_resume_subpath(mut out: PathBuf, mut after_close: bool, sx: f64, sy: f64) {
+    if after_close { out.move_to(sx, sy); after_close = false }
+}
+
+priv fn path_vec_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot = ux * vx + uy * vy
+    let len = std.f64.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+    if !len.is_finite() || len < 1e-18 { return 0.0 }
+    let ang = std.f64.acos(path_clamp(dot / len, -1.0, 1.0))
+    if ux * vy - uy * vx < 0.0 { -ang } else { ang }
+}
+
+priv fn path_arc_to_cubics(
+    mut out: PathBuf,
+    x1: f64, y1: f64,
+    rx_in: f64, ry_in: f64,
+    x_rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    x2: f64, y2: f64,
+) {
+    if std.f64.abs(x1 - x2) < 1e-12 && std.f64.abs(y1 - y2) < 1e-12 { return }
+    let rx = std.f64.abs(rx_in)
+    let ry = std.f64.abs(ry_in)
+    if rx < 1e-12 || ry < 1e-12 {
+        out.line_to(x2, y2)
+        return
+    }
+    let phi = x_rot_deg * (std.f64.PI / 180.0)
+    let cosphi = std.f64.cos(phi)
+    let sinphi = std.f64.sin(phi)
+    let dx2 = (x1 - x2) * 0.5
+    let dy2 = (y1 - y2) * 0.5
+    let x1p = cosphi * dx2 + sinphi * dy2
+    let y1p = -sinphi * dx2 + cosphi * dy2
+    let ux0 = x1p / rx
+    let uy0 = y1p / ry
+    let lam = ux0 * ux0 + uy0 * uy0
+    if !(lam > 0.0) || !lam.is_finite() {
+        out.line_to(x2, y2)
+        return
+    }
+    let sq = 0.0
+    if lam > 1.0 {
+        let s = std.f64.sqrt(lam)
+        rx *= s; ry *= s
+    } else if lam < 1.0 {
+        let ratio = (1.0 - lam) / lam
+        if ratio > 0.0 { sq = std.f64.sqrt(ratio) }
+    }
+    if large_arc == sweep { sq = -sq }
+    let cxp = (sq * uy0) * rx
+    let cyp = -((sq * ux0) * ry)
+    let cx = cosphi * cxp - sinphi * cyp + (x1 + x2) * 0.5
+    let cy = sinphi * cxp + cosphi * cyp + (y1 + y2) * 0.5
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let theta1 = path_vec_angle(1.0, 0.0, ux, uy)
+    let dtheta = path_vec_angle(ux, uy, vx, vy)
+    if !sweep && dtheta > 0.0 { dtheta -= std.f64.TAU }
+    else if sweep && dtheta < 0.0 { dtheta += std.f64.TAU }
+    if dtheta == 0.0 {
+        if !large_arc { out.line_to(x2, y2); return }
+        dtheta = if sweep { std.f64.TAU } else { -std.f64.TAU }
+    }
+    let max_r = if rx > ry { rx } else { ry }
+    let scaled_err = std.f64.pow((1.1163 * max_r) / 0.1, 1.0 / 6.0)
+    let per_turn = if scaled_err > 3.999999 { scaled_err } else { 3.999999 }
+    let segs_f = std.f64.ceil((per_turn * std.f64.abs(dtheta)) / std.f64.TAU)
+    let segs = if !(segs_f >= 1.0) { 1u64 } else if segs_f > 64.0 { 64u64 } else { segs_f.to_u64() }
+    let delta = dtheta / segs.to_f64()
+    let alpha = (4.0 / 3.0) * std.f64.tan(delta * 0.25)
+
+    for k in 0..segs {
+        let t0 = theta1 + k.to_f64() * delta
+        let t1 = t0 + delta
+        let ct0 = std.f64.cos(t0); let st0 = std.f64.sin(t0)
+        let ct1 = std.f64.cos(t1); let st1 = std.f64.sin(t1)
+        let q1x = ct0 - alpha * st0; let q1y = st0 + alpha * ct0
+        let q2x = ct1 + alpha * st1; let q2y = st1 - alpha * ct1
+        let c1x = cx + cosphi * rx * q1x - sinphi * ry * q1y
+        let c1y = cy + sinphi * rx * q1x + cosphi * ry * q1y
+        let c2x = cx + cosphi * rx * q2x - sinphi * ry * q2y
+        let c2y = cy + sinphi * rx * q2x + cosphi * ry * q2y
+        let ex = if k + 1 == segs { x2 } else { cx + cosphi * rx * ct1 - sinphi * ry * st1 }
+        let ey = if k + 1 == segs { y2 } else { cy + sinphi * rx * ct1 + cosphi * ry * st1 }
+        out.cubic_to(c1x, c1y, c2x, c2y, ex, ey)
+    }
+}

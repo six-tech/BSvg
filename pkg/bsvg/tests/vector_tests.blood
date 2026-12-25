@@ -1,0 +1,99 @@
+/// Unit tests for standalone `to_drawing` / `to_drawing_with_fit` vector IR (`REQ-13`).
+namespace bsvg
+
+test "to_drawing preserves CurrentColor when root has no color and resolves explicit root color" {
+    let icon = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><path d=\"M4 4h16v16H4z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-dasharray=\"4 2\" stroke-dashoffset=\"1\"/><rect width=\"4\" height=\"4\" fill=\"#0000ff\"/></svg>"
+    let scene = to_drawing(icon)?
+    assert scene.width == 24.0f32 && scene.height == 24.0f32
+    assert scene.view_box_fit
+
+    let saw_current_stroke = false
+    let saw_blue_fill = false
+    for i in 0..scene.ops.len() {
+        match scene.ops[i] {
+            .Stroke { style, .. } => {
+                if style.paint is .CurrentColor { .. } {
+                    saw_current_stroke = true
+                    assert style.width == 2.0f32
+                    assert style.dash_array.len() == 2
+                    assert style.dash_offset == 1.0f32
+                }
+            }
+            .Fill { paint, .. } => {
+                if paint == (VectorPaint.Solid { color: Rgba8 { r: 0u8, g: 0u8, b: 255u8, a: 255u8 } }) {
+                    saw_blue_fill = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert saw_current_stroke
+    assert saw_blue_fill
+
+    // Explicit root color resolves currentColor to Solid
+    let own = to_drawing("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 4\" color=\"#ff0000\"><rect width=\"4\" height=\"4\" fill=\"currentColor\"/></svg>")?
+    let saw_red = false
+    for i in 0..own.ops.len() {
+        if own.ops[i] is .Fill { paint: .Solid { color: Rgba8 { r: 255u8, g: 0u8, b: 0u8, a: 255u8 } }, .. } {
+            saw_red = true
+        }
+    }
+    assert saw_red
+}
+
+test "to_drawing emits ViewBoxFit, nested Clip, Composite blend modes, and linear/radial gradients" {
+    let svg = """
+    <svg xmlns="http://www.w3.org/2000/svg" width="50" height="100" viewBox="0 0 100 100" preserveAspectRatio="xMinYMid slice">
+      <defs>
+        <linearGradient id="l"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff" stop-opacity="0.5"/></linearGradient>
+        <radialGradient id="r" cx="50" cy="50" r="40" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/></radialGradient>
+        <radialGradient id="ell" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/></radialGradient>
+        <clipPath id="c1"><circle cx="50" cy="50" r="40"/></clipPath>
+        <clipPath id="c2" clip-path="url(#c1)"><rect x="10" y="10" width="80" height="80"/></clipPath>
+      </defs>
+      <g style="mix-blend-mode:multiply" clip-path="url(#c2)">
+        <rect x="10" y="0" width="80" height="20" fill="url(#l)"/>
+        <circle cx="50" cy="50" r="40" fill="url(#r)"/>
+        <rect x="0" y="0" width="80" height="20" fill="url(#ell)"/>
+      </g>
+      <text x="5" y="15">dropped</text>
+    </svg>
+    """
+    let (scene, fit) = to_drawing_with_fit(svg)?
+    assert fit.natural_width == 50.0f32 && fit.natural_height == 100.0f32
+    assert fit.view_box_width == 100.0f32 && fit.view_box_height == 100.0f32
+    assert fit.has_align && fit.align_x == 0.0f32 && fit.align_y == 0.5f32 && fit.slice
+
+    let clip_count: u64 = 0
+    let saw_multiply = false
+    let saw_linear = false
+    let saw_radial = false
+    let saw_transform = false
+    for i in 0..scene.ops.len() {
+        match scene.ops[i] {
+            .Clip { .. } => clip_count += 1
+            .Composite { mode: .Multiply } => saw_multiply = true
+            .Transform { .. } => saw_transform = true
+            .Fill { paint, .. } => {
+                if paint is .LinearGradient { x1, x2, stops, .. } {
+                    saw_linear = true
+                    assert std.f32.abs(x1 - 10.0f32) < 1e-2f32 && std.f32.abs(x2 - 90.0f32) < 1e-2f32
+                    assert stops.len() == 2 && stops[1].color.a == 128u8
+                }
+                if paint is .RadialGradient { .. } {
+                    saw_radial = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert clip_count == 2
+    assert saw_multiply
+    assert saw_linear
+    assert saw_radial
+    // Elliptical radial gradient on 80x20 rect emits Save + Transform + Fill + Restore
+    assert saw_transform
+
+    // Invalid SVG fails cleanly
+    assert (try to_drawing("<html/>")) is .Err(.Invalid { .. })
+}

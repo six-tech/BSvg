@@ -1,0 +1,546 @@
+/// Standalone SVG vector command IR export (`to_drawing` / `to_drawing_with_fit`),
+/// emitting `VectorScene` / `VectorOp` with zero `Tinto` dependency.
+namespace bsvg
+
+/// Maximum recorded `VectorOp` commands allowed per `VectorScene` (1,048,576).
+pub const MAX_VECTOR_OPS: u64 = 1_048_576
+
+/// Standalone viewBox and `preserveAspectRatio` metadata paired with `VectorScene`.
+@derive(Copy, std.Eq, std.Show)
+pub struct VectorViewBoxFit {
+    pub view_box_x: f32
+    pub view_box_y: f32
+    pub view_box_width: f32
+    pub view_box_height: f32
+    pub has_align: bool
+    pub align_x: f32
+    pub align_y: f32
+    pub slice: bool
+    pub natural_width: f32
+    pub natural_height: f32
+}
+
+/// Converts an SVG `source` string into a standalone `VectorScene` IR (zero `Tinto` types).
+/// Preserves `CurrentColor`, nested `Clip`, 15 `BlendMode`s, `GlobalAlpha`, stroke/dash
+/// properties, and linear/radial gradients (including elliptical radial fallback).
+pub fn to_drawing(source: str) -> VectorScene fails { SvgError } {
+    let (scene, _) = to_drawing_with_fit(source)?
+    scene
+}
+
+/// Like `to_drawing`, also returning the parsed `VectorViewBoxFit` for canvas adapters.
+pub fn to_drawing_with_fit(source: str) -> (VectorScene, VectorViewBoxFit) fails { SvgError } {
+    let raw: [u8] = source
+    if raw.len() > MAX_BYTES {
+        fail .TooLarge
+    }
+    let doc = SvgDocument.new()
+    parse_document_into(raw, mut doc)?
+    let _ = check_text(doc)?
+    let path = path_buf_new(64)
+    let sz = document_intrinsic_size(doc, mut path)?
+    let sheet = CssStylesheet.new()
+    css_parse_document_styles(doc, mut sheet)
+
+    let buf = doc.buf.view_of()
+    let vb_opt: Option<ViewBox> = if doc.attr(doc.root, "viewBox") is .Some(vsp) {
+        parse_view_box(buf, vsp)
+    } else {
+        .None
+    }
+    let ar = if doc.attr(doc.root, "preserveAspectRatio") is .Some(asp) {
+        parse_aspect_ratio(buf, asp)
+    } else {
+        aspect_ratio_default()
+    }
+    let (vb_x, vb_y, vb_w, vb_h, has_vb): (f64, f64, f64, f64, bool) = match vb_opt {
+        .Some(vb) => (vb.x, vb.y, vb.width, vb.height, true)
+        .None => (0.0, 0.0, sz.width.to_f64(), sz.height.to_f64(), false)
+    }
+    let fit = VectorViewBoxFit {
+        view_box_x: vb_x.to_f32(),
+        view_box_y: vb_y.to_f32(),
+        view_box_width: vb_w.to_f32(),
+        view_box_height: vb_h.to_f32(),
+        has_align: ar.has_align,
+        align_x: ar.align_x.to_f32(),
+        align_y: ar.align_y.to_f32(),
+        slice: ar.slice,
+        natural_width: sz.width,
+        natural_height: sz.height,
+    }
+
+    // Determine whether the root `<svg>` declares its own explicit `color`.
+    // When it does NOT, `currentColor` paints remain symbolic `VectorPaint.CurrentColor { alpha }`.
+    let base_inh = inherited_style_root(.None)
+    let base_loc = local_style_default()
+    let matched: Vec<CssMatchedRule> = []
+    let decls: Vec<CssDecl> = []
+    let (root_inh, root_loc) = resolve_node_style(doc, sheet, doc.root, base_inh, base_loc, vb_w, vb_h, mut matched, mut decls)
+
+    let ops: Vec<VectorOp> = Vec.with_capacity<VectorOp>(32)
+    if !root_loc.display_none {
+        let child = doc.nodes[doc.root.to_u64()].first_child
+        while child != NODE_NONE {
+            let cn = doc.nodes[child.to_u64()]
+            if !(cn.tag is .TextNode) && !is_non_rendered_tag(cn.tag) && !(cn.tag is .Symbol) {
+                vec_record_node(doc, sheet, child, root_inh, root_loc, 1.0, vb_w, vb_h, 0u32, mut path, mut matched, mut decls, mut ops)?
+            }
+            child = cn.next_sibling
+        }
+    }
+
+    let scene = VectorScene {
+        width: sz.width,
+        height: sz.height,
+        view_box_fit: has_vb,
+        ops: move ops,
+    }
+    (move scene, fit)
+}
+
+priv fn vec_push_op(mut ops: Vec<VectorOp>, move op: VectorOp) fails { SvgError } {
+    if ops.len() >= MAX_VECTOR_OPS {
+        fail .TooManyNodes
+    }
+    ops.push(move op)
+}
+
+priv fn vec_record_node(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    nid: u32,
+    parent_inh: InheritedStyle,
+    parent_loc: LocalStyle,
+    parent_alpha: f64,
+    vp_w: f64,
+    vp_h: f64,
+    depth: u32,
+    mut path: PathBuf,
+    mut matched: Vec<CssMatchedRule>,
+    mut decls: Vec<CssDecl>,
+    mut ops: Vec<VectorOp>,
+) fails { SvgError } {
+    if nid == NODE_NONE || depth > 256u32 { return }
+    if ops.len() >= MAX_VECTOR_OPS { fail .TooManyNodes }
+    let node = doc.nodes[nid.to_u64()]
+    if node.tag is .TextNode || is_non_rendered_tag(node.tag) { return }
+    // Vector replay drops `<text>` and `<image>` (no fonts or bitmaps in vector scene).
+    if node.tag is .Text || node.tag is .Image { return }
+
+    let (inh, loc) = resolve_node_style(doc, sheet, nid, parent_inh, parent_loc, vp_w, vp_h, mut matched, mut decls)
+    if loc.display_none { return }
+    let alpha = parent_alpha * loc.opacity
+    if alpha <= 0.0 { return }
+
+    let buf = doc.buf.view_of()
+    let local_tf = if doc.attr(nid, "transform") is .Some(tsp) {
+        parse_transform64(buf, tsp)
+    } else {
+        tf64_identity()
+    }
+    let has_tf = !local_tf.is_identity()
+    let has_blend = !(loc.blend_mode is .SourceOver)
+    let has_clip = !loc.clip_path.is_empty()
+    let need_save = has_tf || has_blend || has_clip || (node.tag is .G) || (node.tag is .Use)
+
+    if need_save {
+        vec_push_op(mut ops, .Save)?
+    }
+    if has_tf {
+        vec_push_op(mut ops, .Transform { matrix: local_tf.to_f32() })?
+    }
+    if has_blend {
+        vec_push_op(mut ops, .Composite { mode: loc.blend_mode })?
+    }
+    if has_clip {
+        let cdata = if loc.clip_in_sheet { sheet.buf.view_of() } else { buf }
+        if dom_parse_func_iri(cdata, loc.clip_path) is .Some(cid_sp) {
+            let cid = dom_span_to_str(cdata, cid_sp)
+            if doc.lookup_last_id(cid) is .Some(cnid) {
+                let user_bb = compute_drawn_bbox(doc, nid, tf64_identity(), 0u32, mut path)
+                vec_emit_clip_chain(doc, sheet, cnid, user_bb, vp_w, vp_h, inh.font_size, 0u32, mut path, mut ops)?
+            }
+        }
+    }
+
+    match node.tag {
+        .Use => {
+            if doc.href_attr(nid) is .Some(hsp) {
+                if dom_parse_iri(buf, hsp) is .Some(id_sp) {
+                    let id_s = dom_span_to_str(buf, id_sp)
+                    if doc.lookup_first_id(id_s) is .Some(target_id) {
+                        let ux = if doc.attr(nid, "x") is .Some(sp) { parse_length_px(buf, sp, vp_w, inh.font_size, 0.0) } else { 0.0 }
+                        let uy = if doc.attr(nid, "y") is .Some(sp) { parse_length_px(buf, sp, vp_h, inh.font_size, 0.0) } else { 0.0 }
+                        if ux != 0.0 || uy != 0.0 {
+                            vec_push_op(mut ops, .Transform { matrix: tf64_translate(ux, uy).to_f32() })?
+                        }
+                        if doc.nodes[target_id.to_u64()].tag is .Symbol {
+                            let ch = doc.nodes[target_id.to_u64()].first_child
+                            while ch != NODE_NONE {
+                                vec_record_node(doc, sheet, ch, inh, loc, alpha, vp_w, vp_h, depth + 1u32, mut path, mut matched, mut decls, mut ops)?
+                                ch = doc.nodes[ch.to_u64()].next_sibling
+                            }
+                        } else {
+                            vec_record_node(doc, sheet, target_id, inh, loc, alpha, vp_w, vp_h, depth + 1u32, mut path, mut matched, mut decls, mut ops)?
+                        }
+                    }
+                }
+            }
+        }
+        .Path | .Rect | .Circle | .Ellipse | .Line | .Polyline | .Polygon => {
+            if inh.visible && build_shape_path(doc, nid, vp_w, vp_h, inh.font_size, mut path) {
+                let shape_bb = path_tight_bbox(path)
+                if inh.paint_order_stroke_first {
+                    vec_emit_stroke(doc, sheet, path, shape_bb, inh, alpha, vp_w, vp_h, mut ops)?
+                    vec_emit_fill(doc, sheet, path, shape_bb, inh, alpha, vp_w, vp_h, mut ops)?
+                } else {
+                    vec_emit_fill(doc, sheet, path, shape_bb, inh, alpha, vp_w, vp_h, mut ops)?
+                    vec_emit_stroke(doc, sheet, path, shape_bb, inh, alpha, vp_w, vp_h, mut ops)?
+                }
+            }
+        }
+        .G | .Svg | .A | .Switch => {
+            let child = node.first_child
+            while child != NODE_NONE {
+                let cn = doc.nodes[child.to_u64()]
+                if !(cn.tag is .TextNode) && !is_non_rendered_tag(cn.tag) && !(cn.tag is .Symbol) {
+                    vec_record_node(doc, sheet, child, inh, loc, alpha, vp_w, vp_h, depth + 1u32, mut path, mut matched, mut decls, mut ops)?
+                }
+                child = cn.next_sibling
+            }
+        }
+        _ => {}
+    }
+
+    if need_save {
+        vec_push_op(mut ops, .Restore)?
+    }
+}
+
+priv fn vec_emit_clip_chain(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    cnid: u32,
+    user_bb: Rect64,
+    vp_w: f64,
+    vp_h: f64,
+    font_size: f64,
+    depth: u32,
+    mut path: PathBuf,
+    mut ops: Vec<VectorOp>,
+) fails { SvgError } {
+    if depth > 32u32 || !(doc.nodes[cnid.to_u64()].tag is .ClipPath) { return }
+    let buf = doc.buf.view_of()
+    if doc.attr(cnid, "clip-path") is .Some(osp) {
+        if dom_parse_func_iri(buf, osp) is .Some(oid_sp) {
+            let oid = dom_span_to_str(buf, oid_sp)
+            if doc.lookup_last_id(oid) is .Some(onid) {
+                if onid != cnid {
+                    vec_emit_clip_chain(doc, sheet, onid, user_bb, vp_w, vp_h, font_size, depth + 1u32, mut path, mut ops)?
+                }
+            }
+        }
+    }
+    let is_obb = if doc.attr(cnid, "clipPathUnits") is .Some(sp) {
+        std.bytes.eq(doc.span_bytes(dom_trim_span(buf, sp)), b"objectBoundingBox")
+    } else {
+        false
+    }
+    let ctf = if is_obb && user_bb.valid {
+        let bw = user_bb.max_x - user_bb.min_x
+        let bh = user_bb.max_y - user_bb.min_y
+        Transform64 { a: bw, b: 0.0, c: 0.0, d: bh, e: user_bb.min_x, f: user_bb.min_y }
+    } else {
+        tf64_identity()
+    }
+    if doc.attr(cnid, "transform") is .Some(tsp) {
+        ctf = tf64_mul(ctf, parse_transform64(buf, tsp))
+    }
+    let clip_ops: Vec<bfont.PathOp> = []
+    let rule: FillRule = .NonZero
+    let rule_count: u32 = 0
+    vec_collect_clip_ops(doc, cnid, ctf, vp_w, vp_h, font_size, 0u32, mut path, mut clip_ops, mut rule, mut rule_count)
+    let final_rule = if rule_count == 1u32 { rule } else { FillRule.NonZero }
+    vec_push_op(mut ops, .Clip { ops: move clip_ops, rule: final_rule })?
+}
+
+priv fn vec_collect_clip_ops(
+    doc: SvgDocument,
+    parent_nid: u32,
+    parent_tf: Transform64,
+    vp_w: f64,
+    vp_h: f64,
+    font_size: f64,
+    depth: u32,
+    mut path: PathBuf,
+    mut out_ops: Vec<bfont.PathOp>,
+    mut single_rule: FillRule,
+    mut rule_count: u32,
+) {
+    if depth > 32u32 { return }
+    let buf = doc.buf.view_of()
+    let child = doc.nodes[parent_nid.to_u64()].first_child
+    while child != NODE_NONE {
+        let cn = doc.nodes[child.to_u64()]
+        if !(cn.tag is .TextNode) && !is_non_rendered_tag(cn.tag) {
+            let ctf = if doc.attr(child, "transform") is .Some(sp) {
+                tf64_mul(parent_tf, parse_transform64(buf, sp))
+            } else {
+                parent_tf
+            }
+            if build_shape_path(doc, child, vp_w, vp_h, font_size, mut path) {
+                path_buf_to_bfont_ops(path, ctf, mut out_ops)
+                let r: FillRule = if doc.attr(child, "clip-rule") is .Some(sp) {
+                    let tv = dom_trim_span(buf, sp)
+                    if std.bytes.eq_ignore_ascii_case(doc.span_bytes(tv), 0, tv.len(), "evenodd") { .EvenOdd } else { .NonZero }
+                } else {
+                    .NonZero
+                }
+                single_rule = r
+                rule_count += 1u32
+            } else if cn.tag is .G {
+                vec_collect_clip_ops(doc, child, ctf, vp_w, vp_h, font_size, depth + 1u32, mut path, mut out_ops, mut single_rule, mut rule_count)
+            }
+        }
+        child = cn.next_sibling
+    }
+}
+
+priv fn vec_emit_fill(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    path: PathBuf,
+    shape_bb: Rect64,
+    inh: InheritedStyle,
+    alpha: f64,
+    vp_w: f64,
+    vp_h: f64,
+    mut ops: Vec<VectorOp>,
+) fails { SvgError } {
+    let eff_alpha = alpha * inh.fill_opacity
+    if eff_alpha <= 0.0 || inh.fill is .None { return }
+
+    // Check radial elliptical fallback on Fill (exact parity with legacy `drawing.rs`).
+    if inh.fill is .Url { id, in_sheet, .. } {
+        let id_buf = if in_sheet { sheet.buf.view_of() } else { doc.buf.view_of() }
+        let id_s = dom_span_to_str(id_buf, id)
+        if doc.lookup_last_id(id_s) is .Some(gnid) {
+            if doc.nodes[gnid.to_u64()].tag is .RadialGradient {
+                if resolve_gradient_node(doc, sheet, gnid, inh.color, vp_w, vp_h, inh.font_size) is .Some(grad) {
+                    let gtf = vec_grad_transform(grad, shape_bb)
+                    if !vec_is_similarity(gtf) {
+                        if gtf.invert() is .Some(inv) {
+                            let stops = vec_convert_stops(grad.stops.view_of(), inh.has_explicit_color)
+                            let local_ops: Vec<bfont.PathOp> = []
+                            path_buf_to_bfont_ops(path, inv, mut local_ops)
+                            vec_push_op(mut ops, .GlobalAlpha { alpha: eff_alpha.to_f32() })?
+                            vec_push_op(mut ops, .Save)?
+                            vec_push_op(mut ops, .Transform { matrix: gtf.to_f32() })?
+                            vec_push_op(mut ops, .Fill {
+                                ops: move local_ops,
+                                paint: .RadialGradient {
+                                    cx: grad.cx.to_f32(),
+                                    cy: grad.cy.to_f32(),
+                                    r: grad.r.to_f32(),
+                                    fx: grad.fx.to_f32(),
+                                    fy: grad.fy.to_f32(),
+                                    fr: grad.fr.to_f32(),
+                                    spread: grad.spread,
+                                    stops: move stops,
+                                },
+                                rule: inh.fill_rule,
+                            })?
+                            vec_push_op(mut ops, .Restore)?
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(vpaint) = vec_resolve_paint(doc, sheet, inh.fill, inh.color, inh.has_explicit_color, eff_alpha, shape_bb, vp_w, vp_h, inh.font_size) else {
+        return
+    }
+    let path_ops: Vec<bfont.PathOp> = Vec.with_capacity<bfont.PathOp>(path.cmds.len())
+    path_buf_to_bfont_ops(path, tf64_identity(), mut path_ops)
+    vec_push_op(mut ops, .GlobalAlpha { alpha: eff_alpha.to_f32() })?
+    vec_push_op(mut ops, .Fill { ops: move path_ops, paint: move vpaint, rule: inh.fill_rule })?
+}
+
+priv fn vec_emit_stroke(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    path: PathBuf,
+    shape_bb: Rect64,
+    inh: InheritedStyle,
+    alpha: f64,
+    vp_w: f64,
+    vp_h: f64,
+    mut ops: Vec<VectorOp>,
+) fails { SvgError } {
+    let eff_alpha = alpha * inh.stroke_opacity
+    if eff_alpha <= 0.0 || inh.stroke is .None || inh.stroke_width <= 0.0 { return }
+    let .Some(vpaint) = vec_resolve_paint(doc, sheet, inh.stroke, inh.color, inh.has_explicit_color, eff_alpha, shape_bb, vp_w, vp_h, inh.font_size) else {
+        return
+    }
+    let vp_diag = std.f64.sqrt((vp_w * vp_w + vp_h * vp_h) * 0.5)
+    let dash64: Vec<f64> = []
+    if !inh.dash_span.is_empty() {
+        let ddata = if inh.dash_in_sheet { sheet.buf.view_of() } else { doc.buf.view_of() }
+        let _ = parse_dash_array(ddata, inh.dash_span, vp_diag, inh.font_size, mut dash64)
+    }
+    let dash32: Vec<f32> = Vec.with_capacity<f32>(dash64.len())
+    for k in 0..dash64.len() { dash32.push(dash64[k].to_f32()) }
+    let path_ops: Vec<bfont.PathOp> = Vec.with_capacity<bfont.PathOp>(path.cmds.len())
+    path_buf_to_bfont_ops(path, tf64_identity(), mut path_ops)
+    vec_push_op(mut ops, .GlobalAlpha { alpha: eff_alpha.to_f32() })?
+    vec_push_op(mut ops, .Stroke {
+        ops: move path_ops,
+        style: VectorStroke {
+            paint: move vpaint,
+            width: inh.stroke_width.to_f32(),
+            line_cap: inh.stroke_cap,
+            line_join: inh.stroke_join,
+            miter_limit: inh.stroke_miter_limit.to_f32(),
+            dash_array: move dash32,
+            dash_offset: inh.stroke_dash_offset.to_f32(),
+        },
+    })?
+}
+
+priv fn vec_resolve_paint(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    paint: StylePaint,
+    current_color: Rgba8,
+    has_explicit_color: bool,
+    eff_alpha: f64,
+    shape_bb: Rect64,
+    vp_w: f64,
+    vp_h: f64,
+    font_size: f64,
+) -> Option<VectorPaint> {
+    match paint {
+        .None => .None
+        .CurrentColor => {
+            if has_explicit_color {
+                .Some(.Solid { color: current_color })
+            } else {
+                .Some(.CurrentColor { alpha: eff_alpha.to_f32() })
+            }
+        }
+        .Solid { color } => .Some(.Solid { color })
+        .Url { id, in_sheet, fallback } => {
+            let id_buf = if in_sheet { sheet.buf.view_of() } else { doc.buf.view_of() }
+            let id_s = dom_span_to_str(id_buf, id)
+            if doc.lookup_last_id(id_s) is .Some(gnid) {
+                let tag = doc.nodes[gnid.to_u64()].tag
+                if tag is .LinearGradient || tag is .RadialGradient {
+                    if resolve_gradient_node(doc, sheet, gnid, current_color, vp_w, vp_h, font_size) is .Some(grad) {
+                        let gtf = vec_grad_transform(grad, shape_bb)
+                        let stops = vec_convert_stops(grad.stops.view_of(), has_explicit_color)
+                        if !grad.is_radial {
+                            let (sx, sy, ex, ey) = vec_linear_line(gtf, grad.x1, grad.y1, grad.x2, grad.y2)
+                            return .Some(.LinearGradient {
+                                x1: sx.to_f32(),
+                                y1: sy.to_f32(),
+                                x2: ex.to_f32(),
+                                y2: ey.to_f32(),
+                                spread: grad.spread,
+                                stops: move stops,
+                            })
+                        } else {
+                            let fc = gtf.apply(grad.fx, grad.fy)
+                            let cc = gtf.apply(grad.cx, grad.cy)
+                            let scale = std.f64.sqrt(std.f64.abs(gtf.a * gtf.d - gtf.b * gtf.c))
+                            return .Some(.RadialGradient {
+                                cx: cc.x.to_f32(),
+                                cy: cc.y.to_f32(),
+                                r: (grad.r * scale).to_f32(),
+                                fx: fc.x.to_f32(),
+                                fy: fc.y.to_f32(),
+                                fr: (grad.fr * scale).to_f32(),
+                                spread: grad.spread,
+                                stops: move stops,
+                            })
+                        }
+                    }
+                } else if tag is .Pattern {
+                    // Patterns are omitted in standalone vector replay (matching legacy `drawing.rs`).
+                    return .None
+                }
+            }
+            match fallback {
+                .None | .ExplicitNone => .None
+                .CurrentColor => {
+                    if has_explicit_color { .Some(.Solid { color: current_color }) }
+                    else { .Some(.CurrentColor { alpha: eff_alpha.to_f32() }) }
+                }
+                .Color { color } => .Some(.Solid { color })
+            }
+        }
+    }
+}
+
+priv fn vec_grad_transform(grad: ResolvedGradient, shape_bb: Rect64) -> Transform64 {
+    match grad.units {
+        .UserSpaceOnUse => grad.transform
+        .ObjectBoundingBox => {
+            if !shape_bb.valid { return grad.transform }
+            let bw = shape_bb.max_x - shape_bb.min_x
+            let bh = shape_bb.max_y - shape_bb.min_y
+            tf64_mul(Transform64 { a: bw, b: 0.0, c: 0.0, d: bh, e: shape_bb.min_x, f: shape_bb.min_y }, grad.transform)
+        }
+    }
+}
+
+priv fn vec_is_similarity(ts: Transform64) -> bool {
+    let s1 = std.f64.abs(ts.a)
+    let s2 = std.f64.abs(ts.d)
+    let s3 = std.f64.abs(ts.c)
+    let s4 = std.f64.abs(ts.b)
+    let scale = s1
+    if s2 > scale { scale = s2 }
+    if s3 > scale { scale = s3 }
+    if s4 > scale { scale = s4 }
+    std.f64.abs(ts.a - ts.d) <= 1e-4 * scale && std.f64.abs(ts.c + ts.b) <= 1e-4 * scale
+}
+
+priv fn vec_linear_line(ts: Transform64, x1: f64, y1: f64, x2: f64, y2: f64) -> (f64, f64, f64, f64) {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let det = ts.a * ts.d - ts.b * ts.c
+    let len2 = dx * dx + dy * dy
+    let start = ts.apply(x1, y1)
+    if std.f64.abs(det) <= 1e-18 || len2 <= 1e-18 {
+        return (start.x, start.y, start.x, start.y)
+    }
+    let gx = (ts.d * dx - ts.b * dy) / det / len2
+    let gy = (-ts.c * dx + ts.a * dy) / det / len2
+    let g2 = gx * gx + gy * gy
+    if g2 <= 1e-18 {
+        return (start.x, start.y, start.x, start.y)
+    }
+    (start.x, start.y, start.x + gx / g2, start.y + gy / g2)
+}
+
+priv fn vec_convert_stops(stops: [GradStop64], has_explicit_color: bool) -> Vec<ColorStop> {
+    let out: Vec<ColorStop> = Vec.with_capacity<ColorStop>(stops.len())
+    for i in 0..stops.len() {
+        let s = stops[i]
+        let c = if s.is_current_color && !has_explicit_color {
+            Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        } else {
+            s.color
+        }
+        let a = (c.a.to_f64() * s.opacity + 0.5).to_u32()
+        let au = (if a > 255u32 { 255u32 } else { a }).to_u8()
+        out.push(ColorStop {
+            offset: s.offset.to_f32(),
+            color: Rgba8 { r: c.r, g: c.g, b: c.b, a: au },
+        })
+    }
+    out
+}

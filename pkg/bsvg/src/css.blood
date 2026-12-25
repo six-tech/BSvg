@@ -1,0 +1,1389 @@
+/// Lean pure-Blood SVG CSS parser, Selectors L3/L4 matcher over `SvgDocument`,
+/// inline `style="..."` tokenizer (`simplecss` quirks), and CSS color/paint parsing.
+namespace bsvg
+
+/// One CSS declaration (`name: value [!important]`) indexing a byte buffer.
+@derive(Copy, std.Eq, std.Show)
+pub struct CssDecl {
+    pub name: ByteSpan
+    pub value: ByteSpan
+    pub important: bool
+}
+
+/// Attribute selector match operator.
+@derive(Copy, std.Eq, std.Show)
+pub enum CssAttrOp {
+    Exists
+    Exact
+    Word
+    DashPrefix
+    Prefix
+    Suffix
+    Substring
+}
+
+/// Pseudo-class selector kind.
+@derive(Copy, std.Eq, std.Show)
+pub enum CssPseudoKind {
+    FirstChild
+    LastChild
+    OnlyChild
+    Empty
+    Root
+    NthChild { a: i32, b: i32 }
+    Unsupported
+}
+
+/// One simple selector atom inside a compound selector.
+@derive(Copy, std.Eq, std.Show)
+pub enum CssSimple {
+    Universal
+    Type { name: ByteSpan }
+    Class { name: ByteSpan }
+    Id { name: ByteSpan }
+    Attr { name: ByteSpan, op: CssAttrOp, val: ByteSpan, case_insensitive: bool }
+    Pseudo { kind: CssPseudoKind }
+    NotType { name: ByteSpan }
+    NotClass { name: ByteSpan }
+    NotId { name: ByteSpan }
+}
+
+/// Combinator connecting a compound selector to its left neighbor.
+@derive(Copy, std.Eq, std.Show)
+pub enum CssCombinator {
+    None
+    Descendant
+    Child
+    AdjacentSibling
+    GeneralSibling
+}
+
+/// One compound selector (`simples[start..start+len]`) and its combinator from the left.
+@derive(Copy, std.Eq, std.Show)
+pub struct CssCompound {
+    pub simple_start: u32
+    pub simple_len: u32
+    pub combinator_from_left: CssCombinator
+}
+
+/// One parsed selector in a selector list with precomputed specificity.
+@derive(Copy, std.Eq, std.Show)
+pub struct CssSelector {
+    pub compound_start: u32
+    pub compound_len: u32
+    pub specificity: u32
+    pub rule_idx: u32
+}
+
+/// One CSS rule's declaration slice.
+@derive(Copy, std.Eq, std.Show)
+pub struct CssRule {
+    pub decl_start: u32
+    pub decl_len: u32
+    pub order: u32
+}
+
+/// Matched rule reference sorted by cascade precedence `(important, specificity, order)`.
+@derive(Copy, std.Eq, std.Show)
+pub struct CssMatchedRule {
+    pub specificity: u32
+    pub order: u32
+    pub rule_idx: u32
+}
+
+/// Reusable compiled stylesheet over one SVG document's `<style>` blocks.
+pub struct CssStylesheet {
+    pub buf: Vec<u8>
+    pub simples: Vec<CssSimple>
+    pub compounds: Vec<CssCompound>
+    pub selectors: Vec<CssSelector>
+    pub decls: Vec<CssDecl>
+    pub rules: Vec<CssRule>
+}
+
+/// Creates an empty reusable `CssStylesheet`.
+pub fn CssStylesheet.new() -> CssStylesheet {
+    CssStylesheet {
+        buf: Vec.with_capacity_u8(0),
+        simples: Vec.with_capacity<CssSimple>(0),
+        compounds: Vec.with_capacity<CssCompound>(0),
+        selectors: Vec.with_capacity<CssSelector>(0),
+        decls: Vec.with_capacity<CssDecl>(0),
+        rules: Vec.with_capacity<CssRule>(0),
+    }
+}
+
+/// Clears `sheet` while preserving backing capacity.
+pub fn CssStylesheet.reset(mut sheet: CssStylesheet) {
+    sheet.buf.clear()
+    sheet.simples.clear()
+    sheet.compounds.clear()
+    sheet.selectors.clear()
+    sheet.decls.clear()
+    sheet.rules.clear()
+}
+
+/// Returns `true` when `sheet` contains no rules.
+@inline
+pub fn CssStylesheet.is_empty(sheet: CssStylesheet) -> bool {
+    sheet.rules.is_empty()
+}
+
+/// Parsed paint value (solid color, `currentColor`, `none`, or `url(#id)` with optional fallback).
+@derive(Copy, std.Eq, std.Show)
+pub enum PaintFallback {
+    None
+    ExplicitNone
+    CurrentColor
+    Color { color: Rgba8 }
+}
+
+/// Parsed SVG `fill` or `stroke` paint value.
+@derive(Copy, std.Eq, std.Show)
+pub enum ParsedPaint {
+    None
+    CurrentColor
+    Color { color: Rgba8 }
+    Url { id: ByteSpan, fallback: PaintFallback }
+}
+
+/// Parses inline `style="..."` declarations from `data[span]` into `out` (appending),
+/// supporting `simplecss` quirks (`/*...*/` comments, leading `*` IE hack, `marker` shorthand).
+pub fn css_parse_inline_decls(data: [u8], span: ByteSpan, mut out: Vec<CssDecl>) {
+    let i = span.start.to_u64()
+    let end = span.end.to_u64()
+    if end > data.len() { end = data.len() }
+    while i < end {
+        i = css_skip_ws_comments(data, i, end)
+        if i >= end { break }
+        if data[i] == ';' {
+            i += 1
+            continue
+        }
+        // `simplecss` quirk: drop leading `*` IE property hack.
+        if data[i] == '*' {
+            i += 1
+            i = css_skip_ws_comments(data, i, end)
+        }
+        let name_start = i
+        while i < end && data[i] != ':' && data[i] != ';' && data[i] != '{' && data[i] != '}' {
+            if i + 1 < end && data[i] == '/' && data[i + 1] == '*' {
+                break
+            }
+            i += 1
+        }
+        let name_end = css_trim_end(data, name_start, i)
+        i = css_skip_ws_comments(data, i, end)
+        if i >= end || data[i] != ':' {
+            // Skip malformed declaration to next `;`.
+            while i < end && data[i] != ';' { i += 1 }
+            if i < end { i += 1 }
+            continue
+        }
+        i += 1 // skip ':'
+        i = css_skip_ws_comments(data, i, end)
+        let val_start = i
+        let paren_depth: u32 = 0
+        while i < end {
+            let b = data[i]
+            if b == '"' || b == '\'' {
+                i = css_skip_quoted(data, i, end)
+                continue
+            }
+            if i + 1 < end && b == '/' && data[i + 1] == '*' {
+                i = css_skip_comment(data, i, end)
+                continue
+            }
+            if b == '(' {
+                paren_depth += 1
+                i += 1
+                continue
+            }
+            if b == ')' && paren_depth > 0 {
+                paren_depth -= 1
+                i += 1
+                continue
+            }
+            if b == ';' && paren_depth == 0 {
+                break
+            }
+            i += 1
+        }
+        let raw_val_end = css_trim_end(data, val_start, i)
+        if i < end && data[i] == ';' {
+            i += 1
+        }
+        if name_end > name_start && raw_val_end > val_start {
+            let (val_end, important) = css_strip_important(data, val_start, raw_val_end)
+            if val_end > val_start {
+                out.push(CssDecl {
+                    name: ByteSpan { start: name_start.to_u32(), end: name_end.to_u32() },
+                    value: ByteSpan { start: val_start.to_u32(), end: val_end.to_u32() },
+                    important,
+                })
+            }
+        }
+    }
+}
+
+/// Parses CSS stylesheet text into `sheet` (appending rules to `sheet`).
+pub fn css_parse_stylesheet(mut sheet: CssStylesheet, css_bytes: [u8]) {
+    if css_bytes.is_empty() { return }
+    let base = sheet.buf.len()
+    // Strip comments while copying into `sheet.buf` so selector & declaration spans are clean.
+    css_copy_strip_comments(css_bytes, mut sheet.buf)
+    let data = sheet.buf.view_of()
+    let end = data.len()
+    let i = base
+    while i < end {
+        i = css_skip_ws(data, i, end)
+        if i >= end { break }
+        // At-rules (`@keyframes`, `@media`, `@import`, etc.): skip cleanly.
+        if data[i] == '@' {
+            i = css_skip_at_rule(data, i, end)
+            continue
+        }
+        let sel_start = i
+        while i < end && data[i] != '{' && data[i] != '}' {
+            if data[i] == '"' || data[i] == '\'' {
+                i = css_skip_quoted(data, i, end)
+            } else {
+                i += 1
+            }
+        }
+        if i >= end { break }
+        if data[i] == '}' {
+            i += 1
+            continue
+        }
+        let sel_end = css_trim_end(data, sel_start, i)
+        i += 1 // skip '{'
+        let block_start = i
+        let brace_depth: u32 = 1
+        while i < end && brace_depth > 0 {
+            let b = data[i]
+            if b == '"' || b == '\'' {
+                i = css_skip_quoted(data, i, end)
+            } else if b == '{' {
+                brace_depth += 1
+                i += 1
+            } else if b == '}' {
+                brace_depth -= 1
+                if brace_depth > 0 { i += 1 }
+            } else {
+                i += 1
+            }
+        }
+        let block_end = i
+        if i < end && data[i] == '}' { i += 1 }
+        if sel_end <= sel_start { continue }
+        let decl_start = sheet.decls.len().to_u32()
+        css_parse_inline_decls(sheet.buf.view_of(), ByteSpan { start: block_start.to_u32(), end: block_end.to_u32() }, mut sheet.decls)
+        let decl_len = sheet.decls.len().to_u32() - decl_start
+        if decl_len == 0u32 { continue }
+        let rule_idx = sheet.rules.len().to_u32()
+        sheet.rules.push(CssRule { decl_start, decl_len, order: rule_idx })
+        css_parse_selector_list(mut sheet, sel_start, sel_end, rule_idx)
+    }
+}
+
+/// Parses all `<style>` elements in `doc` into `sheet` (resetting `sheet` first).
+pub fn css_parse_document_styles(doc: SvgDocument, mut sheet: CssStylesheet) {
+    sheet.reset()
+    if !doc.has_style_tags { return }
+    for si in 0..doc.style_nodes.len() {
+        let style_nid = doc.style_nodes[si]
+        let child = doc.nodes[style_nid.to_u64()].first_child
+        while child != NODE_NONE {
+            let cn = doc.nodes[child.to_u64()]
+            if cn.tag is .TextNode && !cn.text_span().is_empty() {
+                css_parse_stylesheet(mut sheet, doc.span_bytes(cn.text_span()))
+            }
+            child = cn.next_sibling
+        }
+    }
+}
+
+/// Matches all rules in `sheet` against `node_id` in `doc` and appends matching rules
+/// sorted in ascending cascade order (`specificity`, then `order`).
+pub fn css_match_node(doc: SvgDocument, sheet: CssStylesheet, node_id: u32, mut out: Vec<CssMatchedRule>) {
+    out.clear()
+    if sheet.selectors.is_empty() || node_id >= doc.nodes.len().to_u32() { return }
+    let sbuf = sheet.buf.view_of()
+    let dbuf = doc.buf.view_of()
+    for si in 0..sheet.selectors.len() {
+        let sel = sheet.selectors[si]
+        if css_selector_matches(doc, dbuf, sheet, sbuf, sel, node_id) {
+            let rule = sheet.rules[sel.rule_idx.to_u64()]
+            out.push(CssMatchedRule {
+                specificity: sel.specificity,
+                order: rule.order,
+                rule_idx: sel.rule_idx,
+            })
+        }
+    }
+    // Insertion sort (matching rule counts per node are small, typically 0..16, zero alloc).
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let key = out[i]
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let gt = prev.specificity > key.specificity
+                || (prev.specificity == key.specificity && prev.order > key.order)
+            if !gt { break }
+            out[j] = prev
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+}
+
+/// Parses a CSS/SVG color (`#hex`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `transparent`, named).
+pub fn css_parse_color(data: [u8], raw: ByteSpan) -> Option<Rgba8> {
+    let s = dom_trim_span(data, raw)
+    if s.is_empty() { return .None }
+    let slice = data[s.start.to_u64()..s.end.to_u64()]
+    if slice[0] == '#' {
+        if color.parse_hex(slice) is .Some(bits) {
+            return .Some(css_rgba_from_u32(bits))
+        }
+        return .None
+    }
+    if css_starts_with_ci(slice, "rgb(") || css_starts_with_ci(slice, "rgba(") {
+        if color.parse_rgb(slice) is .Some(bits) {
+            return .Some(css_rgba_from_u32(bits))
+        }
+        return .None
+    }
+    if css_starts_with_ci(slice, "hsl(") || css_starts_with_ci(slice, "hsla(") {
+        return css_parse_hsl(slice)
+    }
+    if css_eq_ci(slice, "transparent") {
+        return .Some(Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0u8 })
+    }
+    if color.lookup_named(slice) is .Some(bits) {
+        return .Some(css_rgba_from_u32(bits))
+    }
+    .None
+}
+
+/// Parses an SVG `fill` / `stroke` paint value including `url(#id) <fallback>`.
+pub fn css_parse_paint(data: [u8], raw: ByteSpan) -> Option<ParsedPaint> {
+    let s = dom_trim_span(data, raw)
+    if s.is_empty() { return .None }
+    let a = s.start.to_u64()
+    let b = s.end.to_u64()
+    let slice = data[a..b]
+    if css_eq_ci(slice, "none") {
+        return .Some(.None)
+    }
+    if css_eq_ci(slice, "currentcolor") {
+        return .Some(.CurrentColor)
+    }
+    if css_starts_with_ci(slice, "url(") {
+        let close = std.bytes.find_byte(data, a + 4, b, ')')
+        if close >= b { return .None }
+        let inner = dom_trim_span(data, ByteSpan { start: (a + 4).to_u32(), end: close.to_u32() })
+        let ins = inner.start.to_u64()
+        let ine = inner.end.to_u64()
+        if ins < ine && (data[ins] == '"' || data[ins] == '\'') {
+            let q = data[ins]
+            if ine - ins < 2 || data[ine - 1] != q { return .None }
+            ins += 1
+            ine -= 1
+            while ins < ine && dom_is_ws(data[ins]) { ins += 1 }
+            while ine > ins && dom_is_ws(data[ine - 1]) { ine -= 1 }
+        }
+        if ine - ins < 2 || data[ins] != '#' { return .None }
+        let id_span = ByteSpan { start: (ins + 1).to_u32(), end: ine.to_u32() }
+        let tail = dom_trim_span(data, ByteSpan { start: (close + 1).to_u32(), end: b.to_u32() })
+        let fallback: PaintFallback = if tail.is_empty() {
+            .None
+        } else {
+            let tslice = data[tail.start.to_u64()..tail.end.to_u64()]
+            if css_eq_ci(tslice, "none") {
+                .ExplicitNone
+            } else if css_eq_ci(tslice, "currentcolor") {
+                .CurrentColor
+            } else if css_parse_color(data, tail) is .Some(c) {
+                .Color { color: c }
+            } else {
+                return .None
+            }
+        }
+        return .Some(.Url { id: id_span, fallback })
+    }
+    if css_parse_color(data, s) is .Some(c) {
+        return .Some(.Color { color: c })
+    }
+    .None
+}
+
+/// Parses CSS `hsl(...)` / `hsla(...)` (comma-separated or CSS Color 4 space/`/` syntax).
+pub fn css_parse_hsl(slice: [u8]) -> Option<Rgba8> {
+    let n = slice.len()
+    let open: u64 = if css_starts_with_ci(slice, "hsla(") {
+        5
+    } else if css_starts_with_ci(slice, "hsl(") {
+        4
+    } else {
+        return .None
+    }
+    if n <= open || slice[n - 1] != ')' { return .None }
+    let end = n - 1
+    let i = css_skip_ws(slice, open, end)
+    let .Some((h_val, i1)) = css_parse_f64_at(slice, i, end) else { return .None }
+    // Optional angle unit: deg, rad, grad, turn
+    let h_deg = h_val
+    let p = i1
+    if p + 3 <= end && std.bytes.eq_ignore_ascii_case(slice, p, p + 3, "deg") {
+        p += 3
+    } else if p + 3 <= end && std.bytes.eq_ignore_ascii_case(slice, p, p + 3, "rad") {
+        h_deg = h_val * (180.0 / std.f64.PI)
+        p += 3
+    } else if p + 4 <= end && std.bytes.eq_ignore_ascii_case(slice, p, p + 4, "grad") {
+        h_deg = h_val * 0.9
+        p += 4
+    } else if p + 4 <= end && std.bytes.eq_ignore_ascii_case(slice, p, p + 4, "turn") {
+        h_deg = h_val * 360.0
+        p += 4
+    }
+    p = css_skip_ws_comma(slice, p, end)
+    let .Some((s_val, i2)) = css_parse_f64_at(slice, p, end) else { return .None }
+    p = i2
+    if p < end && slice[p] == '%' { p += 1 }
+    p = css_skip_ws_comma(slice, p, end)
+    let .Some((l_val, i3)) = css_parse_f64_at(slice, p, end) else { return .None }
+    p = i3
+    if p < end && slice[p] == '%' { p += 1 }
+    p = css_skip_ws(slice, p, end)
+    let alpha = 1.0
+    if p < end {
+        if slice[p] != ',' && slice[p] != '/' { return .None }
+        p = css_skip_ws(slice, p + 1, end)
+        let .Some((a_val, i4)) = css_parse_f64_at(slice, p, end) else { return .None }
+        p = i4
+        if p < end && slice[p] == '%' {
+            alpha = css_clamp_f64(a_val * 0.01, 0.0, 1.0)
+            p += 1
+        } else {
+            alpha = css_clamp_f64(a_val, 0.0, 1.0)
+        }
+        p = css_skip_ws(slice, p, end)
+        if p != end { return .None }
+    }
+    // Convert HSL -> sRGB
+    let h = h_deg - 360.0 * std.f64.floor(h_deg / 360.0)
+    let s = css_clamp_f64(s_val * 0.01, 0.0, 1.0)
+    let l = css_clamp_f64(l_val * 0.01, 0.0, 1.0)
+    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let hp = h / 60.0
+    let rem2 = hp - 2.0 * std.f64.floor(hp * 0.5)
+    let x = c * (1.0 - std.f64.abs(rem2 - 1.0))
+    let (r1, g1, b1): (f64, f64, f64) = if hp < 1.0 {
+        (c, x, 0.0)
+    } else if hp < 2.0 {
+        (x, c, 0.0)
+    } else if hp < 3.0 {
+        (0.0, c, x)
+    } else if hp < 4.0 {
+        (0.0, x, c)
+    } else if hp < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    }
+    let m = l - c * 0.5
+    let r = css_clamp_f64((r1 + m) * 255.0, 0.0, 255.0)
+    let g = css_clamp_f64((g1 + m) * 255.0, 0.0, 255.0)
+    let b = css_clamp_f64((b1 + m) * 255.0, 0.0, 255.0)
+    let a = css_clamp_f64(alpha * 255.0, 0.0, 255.0)
+    .Some(Rgba8 {
+        r: (r + 0.5).to_u8(),
+        g: (g + 0.5).to_u8(),
+        b: (b + 0.5).to_u8(),
+        a: (a + 0.5).to_u8(),
+    })
+}
+
+/// Parses CSS `mix-blend-mode` or `feBlend mode` keyword into `BlendMode`.
+pub fn css_parse_blend_mode(slice: [u8]) -> Option<BlendMode> {
+    if css_eq_ci(slice, "normal") { return .Some(.SourceOver) }
+    if css_eq_ci(slice, "multiply") { return .Some(.Multiply) }
+    if css_eq_ci(slice, "screen") { return .Some(.Screen) }
+    if css_eq_ci(slice, "overlay") { return .Some(.Overlay) }
+    if css_eq_ci(slice, "darken") { return .Some(.Darken) }
+    if css_eq_ci(slice, "lighten") { return .Some(.Lighten) }
+    if css_eq_ci(slice, "color-dodge") { return .Some(.ColorDodge) }
+    if css_eq_ci(slice, "color-burn") { return .Some(.ColorBurn) }
+    if css_eq_ci(slice, "hard-light") { return .Some(.HardLight) }
+    if css_eq_ci(slice, "soft-light") { return .Some(.SoftLight) }
+    if css_eq_ci(slice, "difference") { return .Some(.Difference) }
+    if css_eq_ci(slice, "exclusion") { return .Some(.Exclusion) }
+    if css_eq_ci(slice, "hue") { return .Some(.Hue) }
+    if css_eq_ci(slice, "saturation") { return .Some(.Saturation) }
+    if css_eq_ci(slice, "color") { return .Some(.Color) }
+    if css_eq_ci(slice, "luminosity") { return .Some(.Luminosity) }
+    .None
+}
+
+// --- Internal CSS helpers ---
+
+@inline
+priv fn css_rgba_from_u32(bits: u32) -> Rgba8 {
+    Rgba8 {
+        r: ((bits >> 24u32) & 0xFFu32).to_u8(),
+        g: ((bits >> 16u32) & 0xFFu32).to_u8(),
+        b: ((bits >> 8u32) & 0xFFu32).to_u8(),
+        a: (bits & 0xFFu32).to_u8(),
+    }
+}
+
+@inline
+priv fn css_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+priv fn css_eq_ci(slice: [u8], lower: str) -> bool {
+    slice.len() == lower.len() && std.bytes.eq_ignore_ascii_case(slice, 0, slice.len(), lower)
+}
+
+@inline
+priv fn css_starts_with_ci(slice: [u8], prefix: str) -> bool {
+    let pn = prefix.len()
+    slice.len() >= pn && std.bytes.eq_ignore_ascii_case(slice, 0, pn, prefix)
+}
+
+@inline
+priv fn css_skip_ws(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && dom_is_ws(data[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn css_skip_ws_comma(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = css_skip_ws(data, pos, end)
+    if i < end && data[i] == ',' {
+        return css_skip_ws(data, i + 1, end)
+    }
+    i
+}
+
+priv fn css_skip_comment(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos + 2
+    while i + 1 < end {
+        if data[i] == '*' && data[i + 1] == '/' {
+            return i + 2
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn css_skip_ws_comments(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end {
+        if dom_is_ws(data[i]) {
+            i += 1
+        } else if i + 1 < end && data[i] == '/' && data[i + 1] == '*' {
+            i = css_skip_comment(data, i, end)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn css_skip_quoted(data: [u8], pos: u64, end: u64) -> u64 {
+    let q = data[pos]
+    let i = pos + 1
+    while i < end {
+        let b = data[i]
+        i += 1
+        if b == '\\' && i < end {
+            i += 1
+        } else if b == q {
+            return i
+        }
+    }
+    end
+}
+
+priv fn css_trim_end(data: [u8], start: u64, end: u64) -> u64 {
+    let b = end
+    while b > start && dom_is_ws(data[b - 1]) { b -= 1 }
+    b
+}
+
+priv fn css_copy_strip_comments(src: [u8], mut out: Vec<u8>) {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src[i]
+        if b == '"' || b == '\'' {
+            let start = i
+            i = css_skip_quoted(src, i, n)
+            out.push_bytes(src[start..i])
+        } else if i + 1 < n && b == '/' && src[i + 1] == '*' {
+            i = css_skip_comment(src, i, n)
+            out.push(' ')
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+}
+
+priv fn css_skip_at_rule(data: [u8], start: u64, end: u64) -> u64 {
+    let i = start + 1
+    let depth: u32 = 0
+    while i < end {
+        let b = data[i]
+        if b == '"' || b == '\'' {
+            i = css_skip_quoted(data, i, end)
+        } else if b == ';' && depth == 0 {
+            return i + 1
+        } else if b == '{' {
+            depth += 1
+            i += 1
+        } else if b == '}' {
+            if depth > 0 {
+                depth -= 1
+                i += 1
+                if depth == 0 { return i }
+            } else {
+                return i + 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+priv fn css_strip_important(data: [u8], start: u64, end: u64) -> (u64, bool) {
+    let b = css_trim_end(data, start, end)
+    if b - start >= 10 {
+        // Check trailing `important`
+        let imp_start = b - 9
+        if std.bytes.eq_ignore_ascii_case(data, imp_start, b, "important") {
+            let bang = css_trim_end(data, start, imp_start)
+            if bang > start && data[bang - 1] == '!' {
+                return (css_trim_end(data, start, bang - 1), true)
+            }
+        }
+    }
+    (b, false)
+}
+
+@inline
+priv fn css_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b >= 0x80u8
+}
+
+priv fn css_parse_selector_list(mut sheet: CssStylesheet, start: u64, end: u64, rule_idx: u32) {
+    let i = start
+    while i < end {
+        let part_start = i
+        let bracket_depth: u32 = 0
+        let paren_depth: u32 = 0
+        while i < end {
+            let b = sheet.buf[i]
+            if b == '"' || b == '\'' {
+                i = css_skip_quoted(sheet.buf.view_of(), i, end)
+                continue
+            }
+            if b == '[' { bracket_depth += 1 }
+            else if b == ']' && bracket_depth > 0 { bracket_depth -= 1 }
+            else if b == '(' { paren_depth += 1 }
+            else if b == ')' && paren_depth > 0 { paren_depth -= 1 }
+            else if b == ',' && bracket_depth == 0 && paren_depth == 0 { break }
+            i += 1
+        }
+        let part_end = css_trim_end(sheet.buf.view_of(), part_start, i)
+        let ps = css_skip_ws(sheet.buf.view_of(), part_start, part_end)
+        if ps < part_end {
+            css_parse_complex_selector(mut sheet, ps, part_end, rule_idx)
+        }
+        if i < end && sheet.buf[i] == ',' { i += 1 }
+    }
+}
+
+priv fn css_parse_complex_selector(mut sheet: CssStylesheet, start: u64, end: u64, rule_idx: u32) {
+    let comp_start = sheet.compounds.len().to_u32()
+    let i = start
+    let next_comb: CssCombinator = .None
+    let spec_a: u32 = 0
+    let spec_b: u32 = 0
+    let spec_c: u32 = 0
+    let valid = true
+
+    while i < end {
+        let simple_start = sheet.simples.len().to_u32()
+        while i < end {
+            let b = sheet.buf[i]
+            if dom_is_ws(b) || b == '>' || b == '+' || b == '~' {
+                break
+            }
+            if b == '*' {
+                sheet.simples.push(.Universal)
+                i += 1
+            } else if b == '#' {
+                i += 1
+                let ns = i
+                while i < end && css_is_ident_byte(sheet.buf[i]) { i += 1 }
+                if i == ns { valid = false; break }
+                sheet.simples.push(.Id { name: ByteSpan { start: ns.to_u32(), end: i.to_u32() } })
+                spec_a += 1
+            } else if b == '.' {
+                i += 1
+                let ns = i
+                while i < end && css_is_ident_byte(sheet.buf[i]) { i += 1 }
+                if i == ns { valid = false; break }
+                sheet.simples.push(.Class { name: ByteSpan { start: ns.to_u32(), end: i.to_u32() } })
+                spec_b += 1
+            } else if b == '[' {
+                let .Some((attr_simple, next_i)) = css_parse_attr_selector(sheet.buf.view_of(), i, end) else {
+                    valid = false
+                    break
+                }
+                sheet.simples.push(attr_simple)
+                spec_b += 1
+                i = next_i
+            } else if b == ':' {
+                let .Some((pseudo_simple, add_a, add_b, add_c, next_i)) = css_parse_pseudo_selector(sheet.buf.view_of(), i, end) else {
+                    valid = false
+                    break
+                }
+                sheet.simples.push(pseudo_simple)
+                spec_a += add_a
+                spec_b += add_b
+                spec_c += add_c
+                i = next_i
+            } else if css_is_ident_byte(b) {
+                let ns = i
+                while i < end && css_is_ident_byte(sheet.buf[i]) { i += 1 }
+                // Handle optional namespace prefix like `svg|rect`
+                if i < end && sheet.buf[i] == '|' {
+                    i += 1
+                    ns = i
+                    while i < end && css_is_ident_byte(sheet.buf[i]) { i += 1 }
+                }
+                sheet.simples.push(.Type { name: ByteSpan { start: ns.to_u32(), end: i.to_u32() } })
+                spec_c += 1
+            } else {
+                valid = false
+                break
+            }
+        }
+        if !valid { break }
+        let simple_len = sheet.simples.len().to_u32() - simple_start
+        if simple_len == 0u32 {
+            valid = false
+            break
+        }
+        sheet.compounds.push(CssCompound {
+            simple_start,
+            simple_len,
+            combinator_from_left: next_comb,
+        })
+        let had_ws = false
+        while i < end && dom_is_ws(sheet.buf[i]) {
+            had_ws = true
+            i += 1
+        }
+        if i >= end { break }
+        let cb = sheet.buf[i]
+        if cb == '>' {
+            next_comb = .Child
+            i = css_skip_ws(sheet.buf.view_of(), i + 1, end)
+        } else if cb == '+' {
+            next_comb = .AdjacentSibling
+            i = css_skip_ws(sheet.buf.view_of(), i + 1, end)
+        } else if cb == '~' {
+            next_comb = .GeneralSibling
+            i = css_skip_ws(sheet.buf.view_of(), i + 1, end)
+        } else if had_ws {
+            next_comb = .Descendant
+        } else {
+            valid = false
+            break
+        }
+    }
+    let comp_len = sheet.compounds.len().to_u32() - comp_start
+    if valid && comp_len > 0u32 {
+        let ca = if spec_a > 1023u32 { 1023u32 } else { spec_a }
+        let cb = if spec_b > 1023u32 { 1023u32 } else { spec_b }
+        let cc = if spec_c > 1023u32 { 1023u32 } else { spec_c }
+        let specificity = (ca << 20u32) | (cb << 10u32) | cc
+        sheet.selectors.push(CssSelector {
+            compound_start: comp_start,
+            compound_len: comp_len,
+            specificity,
+            rule_idx,
+        })
+    } else {
+        sheet.compounds.truncate(comp_start.to_u64())
+    }
+}
+
+priv fn css_parse_attr_selector(data: [u8], start: u64, end: u64) -> Option<(CssSimple, u64)> {
+    let i = css_skip_ws(data, start + 1, end)
+    let ns = i
+    while i < end && css_is_ident_byte(data[i]) { i += 1 }
+    if i == ns { return .None }
+    let name = ByteSpan { start: ns.to_u32(), end: i.to_u32() }
+    i = css_skip_ws(data, i, end)
+    if i >= end { return .None }
+    if data[i] == ']' {
+        return .Some((.Attr { name, op: .Exists, val: span_empty(), case_insensitive: false }, i + 1))
+    }
+    let op: CssAttrOp = .Exact
+    if data[i] == '=' {
+        i += 1
+    } else if i + 1 < end && data[i + 1] == '=' {
+        let c = data[i]
+        if c == '~' { op = .Word }
+        else if c == '|' { op = .DashPrefix }
+        else if c == '^' { op = .Prefix }
+        else if c == '$' { op = .Suffix }
+        else if c == '*' { op = .Substring }
+        else { return .None }
+        i += 2
+    } else {
+        return .None
+    }
+    i = css_skip_ws(data, i, end)
+    if i >= end { return .None }
+    let vs = i
+    let ve = i
+    if data[i] == '"' || data[i] == '\'' {
+        let q = data[i]
+        vs = i + 1
+        i += 1
+        while i < end && data[i] != q {
+            if data[i] == '\\' && i + 1 < end { i += 2 } else { i += 1 }
+        }
+        if i >= end { return .None }
+        ve = i
+        i += 1
+    } else {
+        while i < end && !dom_is_ws(data[i]) && data[i] != ']' { i += 1 }
+        ve = i
+    }
+    i = css_skip_ws(data, i, end)
+    let ci = false
+    if i < end && (data[i] == 'i' || data[i] == 'I') {
+        ci = true
+        i = css_skip_ws(data, i + 1, end)
+    } else if i < end && (data[i] == 's' || data[i] == 'S') {
+        i = css_skip_ws(data, i + 1, end)
+    }
+    if i >= end || data[i] != ']' { return .None }
+    .Some((.Attr { name, op, val: ByteSpan { start: vs.to_u32(), end: ve.to_u32() }, case_insensitive: ci }, i + 1))
+}
+
+priv fn css_parse_pseudo_selector(data: [u8], start: u64, end: u64) -> Option<(CssSimple, u32, u32, u32, u64)> {
+    let i = start + 1
+    if i < end && data[i] == ':' {
+        // Pseudo-element (`::before`, etc.) — skip gracefully as unsupported.
+        i += 1
+        while i < end && css_is_ident_byte(data[i]) { i += 1 }
+        return .Some((.Pseudo { kind: .Unsupported }, 0u32, 0u32, 1u32, i))
+    }
+    let ns = i
+    while i < end && css_is_ident_byte(data[i]) { i += 1 }
+    if i == ns { return .None }
+    let name = data[ns..i]
+    if i < end && data[i] == '(' {
+        let arg_start = i + 1
+        let depth: u32 = 1
+        i += 1
+        while i < end && depth > 0 {
+            if data[i] == '(' { depth += 1 }
+            else if data[i] == ')' { depth -= 1 }
+            i += 1
+        }
+        if depth != 0u32 { return .None }
+        let arg_end = i - 1
+        let arg = dom_trim_span(data, ByteSpan { start: arg_start.to_u32(), end: arg_end.to_u32() })
+        if css_eq_ci(name, "not") && !arg.is_empty() {
+            let as_ = arg.start.to_u64()
+            let ae_ = arg.end.to_u64()
+            if data[as_] == '.' && ae_ > as_ + 1 {
+                return .Some((.NotClass { name: ByteSpan { start: (as_ + 1).to_u32(), end: ae_.to_u32() } }, 0u32, 1u32, 0u32, i))
+            }
+            if data[as_] == '#' && ae_ > as_ + 1 {
+                return .Some((.NotId { name: ByteSpan { start: (as_ + 1).to_u32(), end: ae_.to_u32() } }, 1u32, 0u32, 0u32, i))
+            }
+            return .Some((.NotType { name: arg }, 0u32, 0u32, 1u32, i))
+        }
+        if css_eq_ci(name, "nth-child") {
+            let (a, b) = css_parse_an_plus_b(data[arg.start.to_u64()..arg.end.to_u64()])
+            return .Some((.Pseudo { kind: .NthChild { a, b } }, 0u32, 1u32, 0u32, i))
+        }
+        return .Some((.Pseudo { kind: .Unsupported }, 0u32, 1u32, 0u32, i))
+    }
+    let kind: CssPseudoKind = if css_eq_ci(name, "first-child") {
+        .FirstChild
+    } else if css_eq_ci(name, "last-child") {
+        .LastChild
+    } else if css_eq_ci(name, "only-child") {
+        .OnlyChild
+    } else if css_eq_ci(name, "empty") {
+        .Empty
+    } else if css_eq_ci(name, "root") {
+        .Root
+    } else {
+        .Unsupported
+    }
+    .Some((.Pseudo { kind }, 0u32, 1u32, 0u32, i))
+}
+
+priv fn css_parse_an_plus_b(s: [u8]) -> (i32, i32) {
+    if css_eq_ci(s, "odd") { return (2, 1) }
+    if css_eq_ci(s, "even") { return (2, 0) }
+    let n = s.len()
+    let n_pos = n
+    for k in 0..n {
+        if s[k] == 'n' || s[k] == 'N' {
+            n_pos = k
+            break
+        }
+    }
+    if n_pos == n {
+        let b = css_parse_i32_trim(s)
+        return (0, b)
+    }
+    let a_slice = s[0..n_pos]
+    let a: i32 = if a_slice.is_empty() || std.bytes.eq(a_slice, b"+") {
+        1
+    } else if std.bytes.eq(a_slice, b"-") {
+        -1
+    } else {
+        css_parse_i32_trim(a_slice)
+    }
+    let b: i32 = if n_pos + 1 < n {
+        css_parse_i32_trim(s[n_pos + 1..n])
+    } else {
+        0
+    }
+    (a, b)
+}
+
+priv fn css_parse_i32_trim(s: [u8]) -> i32 {
+    let i: u64 = 0
+    let e = s.len()
+    while i < e && dom_is_ws(s[i]) { i += 1 }
+    let neg = false
+    if i < e && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    while i < e && dom_is_ws(s[i]) { i += 1 }
+    let acc: i32 = 0
+    while i < e && s[i] >= '0' && s[i] <= '9' {
+        acc = acc * 10 + (s[i] - '0').to_i32()
+        i += 1
+    }
+    if neg { 0 - acc } else { acc }
+}
+
+// --- Selector matching over `SvgDocument` ---
+
+priv fn css_selector_matches(
+    doc: SvgDocument,
+    dbuf: [u8],
+    sheet: CssStylesheet,
+    sbuf: [u8],
+    sel: CssSelector,
+    node_id: u32,
+) -> bool {
+    if sel.compound_len == 0u32 { return false }
+    let last_idx = sel.compound_start + sel.compound_len - 1u32
+    css_match_compound_chain(doc, dbuf, sheet, sbuf, sel.compound_start, last_idx, node_id)
+}
+
+priv fn css_match_compound_chain(
+    doc: SvgDocument,
+    dbuf: [u8],
+    sheet: CssStylesheet,
+    sbuf: [u8],
+    first_idx: u32,
+    cur_idx: u32,
+    node_id: u32,
+) -> bool {
+    if node_id == NODE_NONE || node_id >= doc.nodes.len().to_u32() { return false }
+    let comp = sheet.compounds[cur_idx.to_u64()]
+    if !css_compound_matches_node(doc, dbuf, sheet, sbuf, comp, node_id) {
+        return false
+    }
+    if cur_idx == first_idx {
+        return true
+    }
+    let prev_idx = cur_idx - 1u32
+    match comp.combinator_from_left {
+        .None => true
+        .Child => {
+            let p = doc.nodes[node_id.to_u64()].parent
+            css_match_compound_chain(doc, dbuf, sheet, sbuf, first_idx, prev_idx, p)
+        }
+        .Descendant => {
+            let p = doc.nodes[node_id.to_u64()].parent
+            while p != NODE_NONE {
+                if css_match_compound_chain(doc, dbuf, sheet, sbuf, first_idx, prev_idx, p) {
+                    return true
+                }
+                p = doc.nodes[p.to_u64()].parent
+            }
+            false
+        }
+        .AdjacentSibling => {
+            let sib = css_prev_element_sibling(doc, node_id)
+            css_match_compound_chain(doc, dbuf, sheet, sbuf, first_idx, prev_idx, sib)
+        }
+        .GeneralSibling => {
+            let sib = css_prev_element_sibling(doc, node_id)
+            while sib != NODE_NONE {
+                if css_match_compound_chain(doc, dbuf, sheet, sbuf, first_idx, prev_idx, sib) {
+                    return true
+                }
+                sib = css_prev_element_sibling(doc, sib)
+            }
+            false
+        }
+    }
+}
+
+priv fn css_prev_element_sibling(doc: SvgDocument, node_id: u32) -> u32 {
+    let cur = doc.nodes[node_id.to_u64()].prev_sibling
+    while cur != NODE_NONE {
+        if !(doc.nodes[cur.to_u64()].tag is .TextNode) {
+            return cur
+        }
+        cur = doc.nodes[cur.to_u64()].prev_sibling
+    }
+    NODE_NONE
+}
+
+priv fn css_next_element_sibling(doc: SvgDocument, node_id: u32) -> u32 {
+    let cur = doc.nodes[node_id.to_u64()].next_sibling
+    while cur != NODE_NONE {
+        if !(doc.nodes[cur.to_u64()].tag is .TextNode) {
+            return cur
+        }
+        cur = doc.nodes[cur.to_u64()].next_sibling
+    }
+    NODE_NONE
+}
+
+priv fn css_compound_matches_node(
+    doc: SvgDocument,
+    dbuf: [u8],
+    sheet: CssStylesheet,
+    sbuf: [u8],
+    comp: CssCompound,
+    node_id: u32,
+) -> bool {
+    let node = doc.nodes[node_id.to_u64()]
+    if node.tag is .TextNode { return false }
+    let start = comp.simple_start.to_u64()
+    let end = start + comp.simple_len.to_u64()
+    let i = start
+    while i < end {
+        let s = sheet.simples[i]
+        let ok = match s {
+            .Universal => true
+            .Type { name } => {
+                let tn = dbuf[node.tag_name.start.to_u64()..node.tag_name.end.to_u64()]
+                let want = sbuf[name.start.to_u64()..name.end.to_u64()]
+                tn.len() == want.len() && std.bytes.eq(tn, want)
+            }
+            .Id { name } => {
+                if node.id_span.is_empty() {
+                    false
+                } else {
+                    let id_b = dbuf[node.id_span.start.to_u64()..node.id_span.end.to_u64()]
+                    let want = sbuf[name.start.to_u64()..name.end.to_u64()]
+                    id_b.len() == want.len() && std.bytes.eq(id_b, want)
+                }
+            }
+            .Class { name } => {
+                if node.class_span.is_empty() {
+                    false
+                } else {
+                    css_class_list_contains(
+                        dbuf[node.class_span.start.to_u64()..node.class_span.end.to_u64()],
+                        sbuf[name.start.to_u64()..name.end.to_u64()],
+                    )
+                }
+            }
+            .Attr { name, op, val, case_insensitive } => {
+                css_attr_matches(doc, dbuf, node, sbuf[name.start.to_u64()..name.end.to_u64()], op, sbuf[val.start.to_u64()..val.end.to_u64()], case_insensitive)
+            }
+            .Pseudo { kind } => css_pseudo_matches(doc, node_id, kind)
+            .NotType { name } => {
+                let tn = dbuf[node.tag_name.start.to_u64()..node.tag_name.end.to_u64()]
+                let want = sbuf[name.start.to_u64()..name.end.to_u64()]
+                !(tn.len() == want.len() && std.bytes.eq(tn, want))
+            }
+            .NotClass { name } => {
+                if node.class_span.is_empty() {
+                    true
+                } else {
+                    !css_class_list_contains(
+                        dbuf[node.class_span.start.to_u64()..node.class_span.end.to_u64()],
+                        sbuf[name.start.to_u64()..name.end.to_u64()],
+                    )
+                }
+            }
+            .NotId { name } => {
+                if node.id_span.is_empty() {
+                    true
+                } else {
+                    let id_b = dbuf[node.id_span.start.to_u64()..node.id_span.end.to_u64()]
+                    let want = sbuf[name.start.to_u64()..name.end.to_u64()]
+                    !(id_b.len() == want.len() && std.bytes.eq(id_b, want))
+                }
+            }
+        }
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn css_class_list_contains(classes: [u8], want: [u8]) -> bool {
+    let n = classes.len()
+    let wn = want.len()
+    if wn == 0 || n < wn { return false }
+    let i: u64 = 0
+    while i < n {
+        while i < n && dom_is_ws(classes[i]) { i += 1 }
+        let start = i
+        while i < n && !dom_is_ws(classes[i]) { i += 1 }
+        if i - start == wn && std.bytes.eq(classes[start..i], want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn css_bytes_eq_opt_ci(a: [u8], b: [u8], ci: bool) -> bool {
+    if a.len() != b.len() { return false }
+    if !ci { return std.bytes.eq(a, b) }
+    for k in 0..a.len() {
+        let ca = if a[k] >= 'A' && a[k] <= 'Z' { a[k] + 32u8 } else { a[k] }
+        let cb = if b[k] >= 'A' && b[k] <= 'Z' { b[k] + 32u8 } else { b[k] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn css_attr_matches(
+    doc: SvgDocument,
+    dbuf: [u8],
+    node: SvgNode,
+    want_name: [u8],
+    op: CssAttrOp,
+    want_val: [u8],
+    ci: bool,
+) -> bool {
+    let start = node.attr_start.to_u64()
+    let end = start + node.attr_len.to_u64()
+    let i = start
+    while i < end {
+        let a = doc.attrs[i]
+        let ls = a.local.start.to_u64()
+        let le = a.local.end.to_u64()
+        if le - ls == want_name.len() && std.bytes.eq(dbuf[ls..le], want_name) {
+            let av = dbuf[a.value.start.to_u64()..a.value.end.to_u64()]
+            return match op {
+                .Exists => true
+                .Exact => css_bytes_eq_opt_ci(av, want_val, ci)
+                .Word => {
+                    if want_val.is_empty() {
+                        false
+                    } else if !ci {
+                        css_class_list_contains(av, want_val)
+                    } else {
+                        let k: u64 = 0
+                        let found = false
+                        while k < av.len() {
+                            while k < av.len() && dom_is_ws(av[k]) { k += 1 }
+                            let ws = k
+                            while k < av.len() && !dom_is_ws(av[k]) { k += 1 }
+                            if css_bytes_eq_opt_ci(av[ws..k], want_val, true) {
+                                found = true
+                                break
+                            }
+                        }
+                        found
+                    }
+                }
+                .DashPrefix => {
+                    if css_bytes_eq_opt_ci(av, want_val, ci) {
+                        true
+                    } else if av.len() > want_val.len() && av[want_val.len()] == '-' {
+                        css_bytes_eq_opt_ci(av[0..want_val.len()], want_val, ci)
+                    } else {
+                        false
+                    }
+                }
+                .Prefix => {
+                    !want_val.is_empty() && av.len() >= want_val.len()
+                        && css_bytes_eq_opt_ci(av[0..want_val.len()], want_val, ci)
+                }
+                .Suffix => {
+                    !want_val.is_empty() && av.len() >= want_val.len()
+                        && css_bytes_eq_opt_ci(av[av.len() - want_val.len()..av.len()], want_val, ci)
+                }
+                .Substring => {
+                    if want_val.is_empty() || av.len() < want_val.len() {
+                        false
+                    } else {
+                        let lim = av.len() - want_val.len()
+                        let k: u64 = 0
+                        let found = false
+                        while k <= lim {
+                            if css_bytes_eq_opt_ci(av[k..k + want_val.len()], want_val, ci) {
+                                found = true
+                                break
+                            }
+                            k += 1
+                        }
+                        found
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn css_pseudo_matches(doc: SvgDocument, node_id: u32, kind: CssPseudoKind) -> bool {
+    match kind {
+        .Root => doc.nodes[node_id.to_u64()].parent == NODE_NONE
+        .FirstChild => css_prev_element_sibling(doc, node_id) == NODE_NONE
+        .LastChild => css_next_element_sibling(doc, node_id) == NODE_NONE
+        .OnlyChild => css_prev_element_sibling(doc, node_id) == NODE_NONE && css_next_element_sibling(doc, node_id) == NODE_NONE
+        .Empty => doc.nodes[node_id.to_u64()].first_child == NODE_NONE
+        .NthChild { a, b } => {
+            let idx: i32 = 1
+            let sib = css_prev_element_sibling(doc, node_id)
+            while sib != NODE_NONE {
+                idx += 1
+                sib = css_prev_element_sibling(doc, sib)
+            }
+            if a == 0 {
+                idx == b
+            } else {
+                let diff = idx - b
+                if a > 0 { diff >= 0 && (diff % a) == 0 } else { diff <= 0 && (diff % a) == 0 }
+            }
+        }
+        .Unsupported => false
+    }
+}
+
+/// Fast ASCII float parser used by CSS `hsl()` and length helpers.
+@overflow(wrap)
+pub fn css_parse_f64_at(data: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+    let i = start
+    if i >= end { return .None }
+    let b0 = data[i]
+    let neg = b0 == '-'
+    if neg || b0 == '+' { i += 1 }
+    let d_start = i
+    let sig_digits: u64 = 0
+    let mant: u64 = 0
+    let frac_digits: i64 = 0
+    let extra_int: i64 = 0
+    while i < end {
+        let d = data[i] - '0'
+        if d > 9u8 { break }
+        if sig_digits == 0 {
+            if d != 0u8 { mant = d.to_u64(); sig_digits = 1 }
+        } else if sig_digits < 18 {
+            mant = mant * 10 + d.to_u64()
+            sig_digits += 1
+        } else if extra_int < 1_000_000 {
+            extra_int += 1
+        }
+        i += 1
+    }
+    let has_digits = i > d_start
+    if i < end && data[i] == '.' {
+        i += 1
+        let f_start = i
+        while i < end {
+            let d = data[i] - '0'
+            if d > 9u8 { break }
+            if sig_digits == 0 && d == 0u8 {
+                if frac_digits < 1_000_000 { frac_digits += 1 }
+            } else if sig_digits < 18 {
+                mant = mant * 10 + d.to_u64()
+                sig_digits += 1
+                if frac_digits < 1_000_000 { frac_digits += 1 }
+            }
+            i += 1
+        }
+        if i > f_start { has_digits = true }
+    }
+    if !has_digits { return .None }
+    let exp: i64 = extra_int - frac_digits
+    if i < end && (data[i] == 'e' || data[i] == 'E') {
+        let save = i
+        i += 1
+        let eneg = false
+        if i < end && (data[i] == '-' || data[i] == '+') {
+            eneg = data[i] == '-'
+            i += 1
+        }
+        let e_start = i
+        let eval: i64 = 0
+        while i < end {
+            let d = data[i] - '0'
+            if d > 9u8 { break }
+            if eval < 1_000_000 { eval = eval * 10 + d.to_i64() }
+            i += 1
+        }
+        if i == e_start { i = save } else if eneg { exp -= eval } else { exp += eval }
+    }
+    let v = css_scale_pow10(mant.to_i64().to_f64(), exp)
+    if !v.is_finite() { return .None }
+    .Some((if neg { -v } else { v }, i))
+}
+
+priv const CSS_POW10: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+@cold
+priv fn css_scale_pow10_slow(v: f64, exp: i64) -> f64 {
+    if exp > 308 { return std.f64.INFINITY }
+    if exp < -342 { return 0.0 }
+    if exp < -308 { return (v / 1e300) * std.f64.pow(10.0, (exp + 300).to_f64()) }
+    v * std.f64.pow(10.0, exp.to_f64())
+}
+
+@inline
+@overflow(wrap)
+priv fn css_scale_pow10(v: f64, exp: i64) -> f64 {
+    if exp == 0 || v == 0.0 { return v }
+    if exp > 0 && exp <= 22 { return v * CSS_POW10[exp.to_u64()] }
+    if exp < 0 && exp >= -22 { return v / CSS_POW10[(0 - exp).to_u64()] }
+    css_scale_pow10_slow(v, exp)
+}

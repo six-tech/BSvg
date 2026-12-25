@@ -1,0 +1,650 @@
+/// Linear & radial gradient resolution (with `href` inheritance, `fx`/`fy`/`fr`,
+/// `spreadMethod`, `gradientTransform`) and 1024-entry premultiplied LUT evaluation.
+namespace bsvg
+
+/// High-precision LUT size (4 KiB L1-resident; < 0.1 LSB quantization error).
+pub const GRAD_LUT_SIZE: u64 = 1024
+
+/// Gradient coordinate space (`gradientUnits`).
+@derive(Copy, std.Eq, std.Show)
+pub enum GradientUnits {
+    ObjectBoundingBox
+    UserSpaceOnUse
+}
+
+/// One resolved gradient stop.
+@derive(Copy, std.Eq, std.Show)
+pub struct GradStop64 {
+    pub offset: f64
+    pub color: Rgba8
+    pub opacity: f64
+    pub is_current_color: bool
+}
+
+/// Resolved `<linearGradient>` or `<radialGradient>` definition after following `href` chains.
+pub struct ResolvedGradient {
+    pub is_radial: bool
+    pub units: GradientUnits
+    pub spread: SpreadMethod
+    pub transform: Transform64
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+    pub cx: f64
+    pub cy: f64
+    pub r: f64
+    pub fx: f64
+    pub fy: f64
+    pub fr: f64
+    pub stops: Vec<GradStop64>
+}
+
+/// Prepared device-space shader for either linear or two-point conical radial gradients.
+pub struct GradientShader {
+    pub is_radial: bool
+    pub valid: bool
+    pub all_opaque: bool
+    pub all_zero: bool
+    pub degenerate_color: u32
+    pub spread: SpreadMethod
+    // Linear parameters: `t = gx * (px + 0.5) + gy * (py + 0.5) + g0`
+    pub gx: f64
+    pub gy: f64
+    pub g0: f64
+    // Radial parameters: inverse transform into gradient space + focal/center circles
+    pub inv_tf: Transform64
+    pub fx: f64
+    pub fy: f64
+    pub fr: f64
+    pub dx: f64
+    pub dy: f64
+    pub dr: f64
+    pub a_coeff: f64
+    pub is_concentric: bool
+    pub opacity: f64
+    pub stops: Vec<GradStop64>
+    pub lut: Vec<u32>
+}
+
+pub fn gradient_shader_new() -> GradientShader {
+    GradientShader {
+        is_radial: false,
+        valid: false,
+        all_opaque: false,
+        all_zero: true,
+        degenerate_color: 0u32,
+        spread: .Pad,
+        gx: 0.0, gy: 0.0, g0: 0.0,
+        inv_tf: tf64_identity(),
+        fx: 0.0, fy: 0.0, fr: 0.0,
+        dx: 0.0, dy: 0.0, dr: 0.0,
+        a_coeff: 0.0,
+        is_concentric: true,
+        opacity: 1.0,
+        stops: Vec.with_capacity<GradStop64>(8),
+        lut: Vec.filled<u32>(GRAD_LUT_SIZE, 0u32),
+    }
+}
+
+/// Resolves a `<linearGradient>` or `<radialGradient>` node in `doc` (following `href`/`xlink:href`).
+pub fn resolve_gradient_node(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    grad_nid: u32,
+    current_color: Rgba8,
+    vp_w: f64,
+    vp_h: f64,
+    font_size: f64,
+) -> Option<ResolvedGradient> {
+    if grad_nid == NODE_NONE || grad_nid >= doc.nodes.len().to_u32() { return .None }
+    let root_tag = doc.nodes[grad_nid.to_u64()].tag
+    if !(root_tag is .LinearGradient) && !(root_tag is .RadialGradient) { return .None }
+    let is_radial = root_tag is .RadialGradient
+    let buf = doc.buf.view_of()
+
+    // Collect href inheritance chain (derived -> base), cycle-guarded up to 32 links.
+    let chain: Vec<u32> = Vec.with_capacity<u32>(4)
+    let cur = grad_nid
+    while cur != NODE_NONE && chain.len() < 32u64 {
+        let dup = for k in 0..chain.len() {
+            if chain[k] == cur { break true }
+        } else {
+            false
+        }
+        if dup { break }
+        let ct = doc.nodes[cur.to_u64()].tag
+        if !(ct is .LinearGradient) && !(ct is .RadialGradient) { break }
+        chain.push(cur)
+        let next = NODE_NONE
+        if doc.href_attr(cur) is .Some(hsp) {
+            if dom_parse_iri(buf, hsp) is .Some(id_sp) {
+                let id_s = dom_span_to_str(buf, id_sp)
+                if doc.lookup_last_id(id_s) is .Some(tid) {
+                    next = tid
+                }
+            }
+        }
+        cur = next
+    }
+
+    let units: GradientUnits = .ObjectBoundingBox
+    let spread: SpreadMethod = .Pad
+    let transform = tf64_identity()
+    let has_units = false
+    let has_spread = false
+    let has_tf = false
+    let stops: Vec<GradStop64> = []
+
+    let x1_sp = span_empty(); let y1_sp = span_empty(); let x2_sp = span_empty(); let y2_sp = span_empty()
+    let cx_sp = span_empty(); let cy_sp = span_empty(); let r_sp = span_empty()
+    let fx_sp = span_empty(); let fy_sp = span_empty(); let fr_sp = span_empty()
+
+    for ci in 0..chain.len() {
+        let nid = chain[ci]
+        let ntag = doc.nodes[nid.to_u64()].tag
+        if !has_units {
+            if doc.attr(nid, "gradientUnits") is .Some(sp) {
+                let tv = dom_trim_span(buf, sp)
+                if std.bytes.eq(doc.span_bytes(tv), b"userSpaceOnUse") {
+                    units = .UserSpaceOnUse
+                } else {
+                    units = .ObjectBoundingBox
+                }
+                has_units = true
+            }
+        }
+        if !has_spread {
+            if doc.attr(nid, "spreadMethod") is .Some(sp) {
+                let tv = dom_trim_span(buf, sp)
+                let bs = doc.span_bytes(tv)
+                if std.bytes.eq(bs, b"reflect") { spread = .Reflect }
+                else if std.bytes.eq(bs, b"repeat") { spread = .Repeat }
+                else { spread = .Pad }
+                has_spread = true
+            }
+        }
+        if !has_tf {
+            if doc.attr(nid, "gradientTransform") is .Some(sp) {
+                transform = parse_transform64(buf, sp)
+                has_tf = true
+            }
+        }
+        if !is_radial && ntag is .LinearGradient {
+            if x1_sp.is_empty() { if doc.attr(nid, "x1") is .Some(sp) { x1_sp = sp } }
+            if y1_sp.is_empty() { if doc.attr(nid, "y1") is .Some(sp) { y1_sp = sp } }
+            if x2_sp.is_empty() { if doc.attr(nid, "x2") is .Some(sp) { x2_sp = sp } }
+            if y2_sp.is_empty() { if doc.attr(nid, "y2") is .Some(sp) { y2_sp = sp } }
+        }
+        if is_radial && ntag is .RadialGradient {
+            if cx_sp.is_empty() { if doc.attr(nid, "cx") is .Some(sp) { cx_sp = sp } }
+            if cy_sp.is_empty() { if doc.attr(nid, "cy") is .Some(sp) { cy_sp = sp } }
+            if r_sp.is_empty() { if doc.attr(nid, "r") is .Some(sp) { r_sp = sp } }
+            if fx_sp.is_empty() { if doc.attr(nid, "fx") is .Some(sp) { fx_sp = sp } }
+            if fy_sp.is_empty() { if doc.attr(nid, "fy") is .Some(sp) { fy_sp = sp } }
+            if fr_sp.is_empty() { if doc.attr(nid, "fr") is .Some(sp) { fr_sp = sp } }
+        }
+        if stops.is_empty() {
+            paint_collect_stops(doc, sheet, nid, current_color, mut stops)
+        }
+    }
+
+    if stops.is_empty() { return .None }
+
+    let is_obb = units is .ObjectBoundingBox
+    let vp_diag = std.f64.sqrt((vp_w * vp_w + vp_h * vp_h) * 0.5)
+    let x1 = paint_resolve_grad_coord(buf, x1_sp, is_obb, vp_w, font_size, 0.0)
+    let y1 = paint_resolve_grad_coord(buf, y1_sp, is_obb, vp_h, font_size, 0.0)
+    let x2 = paint_resolve_grad_coord(buf, x2_sp, is_obb, vp_w, font_size, if is_obb { 1.0 } else { vp_w })
+    let y2 = paint_resolve_grad_coord(buf, y2_sp, is_obb, vp_h, font_size, 0.0)
+
+    let def_half_x = if is_obb { 0.5 } else { vp_w * 0.5 }
+    let def_half_y = if is_obb { 0.5 } else { vp_h * 0.5 }
+    let def_half_r = if is_obb { 0.5 } else { vp_diag * 0.5 }
+    let cx = paint_resolve_grad_coord(buf, cx_sp, is_obb, vp_w, font_size, def_half_x)
+    let cy = paint_resolve_grad_coord(buf, cy_sp, is_obb, vp_h, font_size, def_half_y)
+    let r = paint_resolve_grad_coord(buf, r_sp, is_obb, vp_diag, font_size, def_half_r)
+    let fx = if fx_sp.is_empty() { cx } else { paint_resolve_grad_coord(buf, fx_sp, is_obb, vp_w, font_size, cx) }
+    let fy = if fy_sp.is_empty() { cy } else { paint_resolve_grad_coord(buf, fy_sp, is_obb, vp_h, font_size, cy) }
+    let fr = if fr_sp.is_empty() { 0.0 } else { paint_resolve_grad_coord(buf, fr_sp, is_obb, vp_diag, font_size, 0.0) }
+    if fr < 0.0 { fr = 0.0 }
+
+    .Some(ResolvedGradient {
+        is_radial,
+        units,
+        spread,
+        transform,
+        x1, y1, x2, y2,
+        cx, cy, r, fx, fy, fr,
+        stops: move stops,
+    })
+}
+
+priv fn paint_resolve_grad_coord(buf: [u8], sp: ByteSpan, is_obb: bool, vp_ref: f64, font_size: f64, default_val: f64) -> f64 {
+    if sp.is_empty() { return default_val }
+    if is_obb {
+        parse_obb_coord(buf, sp, default_val)
+    } else {
+        parse_length_px(buf, sp, vp_ref, font_size, default_val)
+    }
+}
+
+priv fn paint_collect_stops(
+    doc: SvgDocument,
+    sheet: CssStylesheet,
+    grad_nid: u32,
+    current_color: Rgba8,
+    mut out: Vec<GradStop64>,
+) {
+    let buf = doc.buf.view_of()
+    let matched: Vec<CssMatchedRule> = []
+    let decls: Vec<CssDecl> = []
+    let prev_offset = 0.0
+    let child = doc.nodes[grad_nid.to_u64()].first_child
+    while child != NODE_NONE {
+        let cn = doc.nodes[child.to_u64()]
+        if cn.tag is .Stop {
+            let raw_off = if doc.attr(child, "offset") is .Some(sp) {
+                parse_obb_coord(buf, sp, 0.0)
+            } else {
+                0.0
+            }
+            let off = if !(raw_off >= 0.0) { 0.0 } else if raw_off > 1.0 { 1.0 } else { raw_off }
+            if off < prev_offset { off = prev_offset }
+            prev_offset = off
+
+            let col = Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+            let op = 1.0
+            let is_cc = false
+
+            if doc.attr(child, "stop-color") is .Some(sp) {
+                paint_apply_stop_color(buf, sp, current_color, mut col, mut is_cc)
+            }
+            if doc.attr(child, "stop-opacity") is .Some(sp) {
+                op = paint_clamp01(parse_f64_or(buf, sp, 1.0))
+            }
+            if !sheet.is_empty() {
+                css_match_node(doc, sheet, child, mut matched)
+                let sbuf = sheet.buf.view_of()
+                for mi in 0..matched.len() {
+                    let r = sheet.rules[matched[mi].rule_idx.to_u64()]
+                    let k = r.decl_start.to_u64()
+                    let ke = k + r.decl_len.to_u64()
+                    while k < ke {
+                        let d = sheet.decls[k]
+                        let nm = sbuf[d.name.start.to_u64()..d.name.end.to_u64()]
+                        if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "stop-color") {
+                            paint_apply_stop_color(sbuf, d.value, current_color, mut col, mut is_cc)
+                        } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "stop-opacity") {
+                            op = paint_clamp01(parse_f64_or(sbuf, d.value, 1.0))
+                        }
+                        k += 1
+                    }
+                }
+            }
+            if !cn.style_span.is_empty() {
+                decls.clear()
+                css_parse_inline_decls(buf, cn.style_span, mut decls)
+                for k in 0..decls.len() {
+                    let d = decls[k]
+                    let nm = doc.span_bytes(d.name)
+                    if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "stop-color") {
+                        paint_apply_stop_color(buf, d.value, current_color, mut col, mut is_cc)
+                    } else if std.bytes.eq_ignore_ascii_case(nm, 0, nm.len(), "stop-opacity") {
+                        op = paint_clamp01(parse_f64_or(buf, d.value, 1.0))
+                    }
+                }
+            }
+            out.push(GradStop64 { offset: off, color: col, opacity: op, is_current_color: is_cc })
+        }
+        child = cn.next_sibling
+    }
+}
+
+priv fn paint_apply_stop_color(data: [u8], sp: ByteSpan, current_color: Rgba8, mut col: Rgba8, mut is_cc: bool) {
+    let ts = dom_trim_span(data, sp)
+    if ts.is_empty() { return }
+    let sl = data[ts.start.to_u64()..ts.end.to_u64()]
+    if std.bytes.eq_ignore_ascii_case(sl, 0, sl.len(), "currentcolor") {
+        col = current_color
+        is_cc = true
+    } else if css_parse_color(data, ts) is .Some(c) {
+        col = c
+        is_cc = false
+    }
+}
+
+/// Prepares `shader` for `grad` in device pixel coordinates with `opacity` in `[0, 1]`.
+pub fn prepare_gradient_shader(
+    grad: ResolvedGradient,
+    ctm: Transform64,
+    bbox: Rect64,
+    opacity: f64,
+    mut shader: GradientShader,
+) -> bool {
+    if grad.stops.is_empty() {
+        shader.valid = false
+        return false
+    }
+    let (all_opaque, all_zero) = paint_bake_lut(grad.stops.view_of(), opacity, mut shader.lut)
+    shader.all_opaque = all_opaque
+    shader.all_zero = all_zero
+    shader.spread = grad.spread
+    shader.is_radial = grad.is_radial
+    shader.opacity = opacity
+    shader.stops.clear()
+    for si in 0..grad.stops.len() { shader.stops.push(grad.stops[si]) }
+    let last_col = shader.lut[GRAD_LUT_SIZE - 1]
+    shader.degenerate_color = last_col
+
+    let gtf = match grad.units {
+        .UserSpaceOnUse => tf64_mul(ctm, grad.transform)
+        .ObjectBoundingBox => {
+            if !bbox.valid {
+                shader.valid = false
+                return false
+            }
+            let bw = bbox.max_x - bbox.min_x
+            let bh = bbox.max_y - bbox.min_y
+            if bw <= 1e-12 || bh <= 1e-12 {
+                shader.valid = false
+                return true
+            }
+            let obb = Transform64 { a: bw, b: 0.0, c: 0.0, d: bh, e: bbox.min_x, f: bbox.min_y }
+            tf64_mul(tf64_mul(ctm, obb), grad.transform)
+        }
+    }
+    let .Some(inv) = gtf.invert() else {
+        shader.valid = false
+        return true
+    }
+
+    if !grad.is_radial {
+        let dx = grad.x2 - grad.x1
+        let dy = grad.y2 - grad.y1
+        let len2 = dx * dx + dy * dy
+        if !len2.is_finite() || len2 <= 1e-18 {
+            shader.valid = false
+            return true
+        }
+        let inv_len2 = 1.0 / len2
+        shader.gx = (inv.a * dx + inv.b * dy) * inv_len2
+        shader.gy = (inv.c * dx + inv.d * dy) * inv_len2
+        shader.g0 = ((inv.e - grad.x1) * dx + (inv.f - grad.y1) * dy) * inv_len2
+        shader.valid = shader.gx.is_finite() && shader.gy.is_finite() && shader.g0.is_finite()
+        return true
+    }
+
+    // Radial gradient preparation.
+    let r = grad.r
+    let fr = grad.fr
+    if r <= 0.0 && fr <= 0.0 {
+        shader.valid = false
+        return true
+    }
+    let fx = grad.fx
+    let fy = grad.fy
+    let cx = grad.cx
+    let cy = grad.cy
+    // SVG 1.1: if fr == 0 and focal point lies outside or on the outer circle, pull it inside.
+    if fr <= 1e-12 && r > 0.0 {
+        let fdx = fx - cx
+        let fdy = fy - cy
+        let fd = std.f64.sqrt(fdx * fdx + fdy * fdy)
+        if fd >= r {
+            let scale = (r * 0.9999) / fd
+            fx = cx + fdx * scale
+            fy = cy + fdy * scale
+        }
+    }
+    let dx = cx - fx
+    let dy = cy - fy
+    let dr = r - fr
+    shader.inv_tf = inv
+    shader.fx = fx
+    shader.fy = fy
+    shader.fr = fr
+    shader.dx = dx
+    shader.dy = dy
+    shader.dr = dr
+    shader.a_coeff = dx * dx + dy * dy - dr * dr
+    shader.is_concentric = std.f64.abs(dx) <= 1e-12 && std.f64.abs(dy) <= 1e-12
+    if shader.is_concentric && std.f64.abs(dr) <= 1e-12 {
+        shader.valid = false
+        return true
+    }
+    shader.valid = true
+    true
+}
+
+/// Evaluates `shader` at device pixel center `(px, py)` returning packed premultiplied `0xAABBGGRR`.
+@inline
+pub fn eval_gradient_px(shader: GradientShader, px: f64, py: f64) -> u32 {
+    if !shader.valid { return shader.degenerate_color }
+    if !shader.is_radial {
+        let t = shader.gx * px + shader.gy * py + shader.g0
+        return paint_eval_stops(shader.stops.view_of(), shader.spread, t, shader.opacity)
+    }
+    let gp = shader.inv_tf.apply(px, py)
+    let ox = gp.x - shader.fx
+    let oy = gp.y - shader.fy
+    if shader.is_concentric {
+        let dist = std.f64.sqrt(ox * ox + oy * oy)
+        let t = (dist - shader.fr) / shader.dr
+        return paint_eval_stops(shader.stops.view_of(), shader.spread, t, shader.opacity)
+    }
+    let a = shader.a_coeff
+    let b = ox * shader.dx + oy * shader.dy + shader.fr * shader.dr
+    let c = ox * ox + oy * oy - shader.fr * shader.fr
+    if std.f64.abs(a) <= 1e-12 {
+        if std.f64.abs(b) <= 1e-12 { return 0u32 }
+        let t = c / (2.0 * b)
+        if shader.fr + t * shader.dr < 0.0 { return 0u32 }
+        return paint_eval_stops(shader.stops.view_of(), shader.spread, t, shader.opacity)
+    }
+    let disc = b * b - a * c
+    if disc < 0.0 { return 0u32 }
+    let s = std.f64.sqrt(disc)
+    let t: f64 = if a < 0.0 {
+        (b - s) / a
+    } else {
+        let t1 = (b + s) / a
+        if shader.fr + t1 * shader.dr >= 0.0 {
+            t1
+        } else {
+            let t2 = (b - s) / a
+            if shader.fr + t2 * shader.dr >= 0.0 { t2 } else { return 0u32 }
+        }
+    }
+    paint_eval_stops(shader.stops.view_of(), shader.spread, t, shader.opacity)
+}
+
+/// Evaluates `shader` at `(px, py)` returning premultiplied `f32` RGBA in `[0, 1]` (matching `tiny-skia` `highp`).
+@inline
+pub fn eval_gradient_px_f32(shader: GradientShader, px: f64, py: f64) -> (f32, f32, f32, f32) {
+    if !shader.valid {
+        let c = shader.degenerate_color
+        let inv255 = 1.0f32 / 255.0f32
+        return (
+            (c & 0xFFu32).to_f32() * inv255,
+            ((c >> 8u32) & 0xFFu32).to_f32() * inv255,
+            ((c >> 16u32) & 0xFFu32).to_f32() * inv255,
+            (c >> 24u32).to_f32() * inv255,
+        )
+    }
+    let t = if !shader.is_radial {
+        shader.gx * px + shader.gy * py + shader.g0
+    } else {
+        let gp = shader.inv_tf.apply(px, py)
+        let ox = gp.x - shader.fx
+        let oy = gp.y - shader.fy
+        if shader.is_concentric {
+            let dist = std.f64.sqrt(ox * ox + oy * oy)
+            (dist - shader.fr) / shader.dr
+        } else {
+            let a = shader.a_coeff
+            let b = ox * shader.dx + oy * shader.dy + shader.fr * shader.dr
+            let c = ox * ox + oy * oy - shader.fr * shader.fr
+            if std.f64.abs(a) <= 1e-12 {
+                if std.f64.abs(b) <= 1e-12 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+                let tv = c / (2.0 * b)
+                if shader.fr + tv * shader.dr < 0.0 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+                tv
+            } else {
+                let disc = b * b - a * c
+                if disc < 0.0 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+                let s = std.f64.sqrt(disc)
+                if a < 0.0 {
+                    (b - s) / a
+                } else {
+                    let t1 = (b + s) / a
+                    if shader.fr + t1 * shader.dr >= 0.0 {
+                        t1
+                    } else {
+                        let t2 = (b - s) / a
+                        if shader.fr + t2 * shader.dr >= 0.0 { t2 } else { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+                    }
+                }
+            }
+        }
+    }
+    paint_eval_stops_f32(shader.stops.view_of(), shader.spread, t, shader.opacity)
+}
+
+@inline
+priv fn paint_eval_stops_f32(stops: [GradStop64], spread: SpreadMethod, t_in: f64, opacity: f64) -> (f32, f32, f32, f32) {
+    let n = stops.len()
+    if n == 0 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let t = match spread {
+        .Pad => if !(t_in >= 0.0) { 0.0 } else if t_in > 1.0 { 1.0 } else { t_in }
+        .Repeat => t_in - std.f64.floor(t_in)
+        .Reflect => {
+            let p = t_in - 2.0 * std.f64.floor(t_in * 0.5)
+            if p > 1.0 { 2.0 - p } else { p }
+        }
+    }
+    let op = paint_clamp01(opacity)
+    let inv255 = 1.0f32 / 255.0f32
+    if n == 1 || t <= stops[0].offset {
+        let s = stops[0]
+        let a = ((s.color.a.to_f64() * paint_clamp01(s.opacity) * op) + 0.5).to_u8().to_f32() * inv255
+        return (s.color.r.to_f32() * inv255 * a, s.color.g.to_f32() * inv255 * a, s.color.b.to_f32() * inv255 * a, a)
+    }
+    if t >= stops[n - 1].offset {
+        let s = stops[n - 1]
+        let a = ((s.color.a.to_f64() * paint_clamp01(s.opacity) * op) + 0.5).to_u8().to_f32() * inv255
+        return (s.color.r.to_f32() * inv255 * a, s.color.g.to_f32() * inv255 * a, s.color.b.to_f32() * inv255 * a, a)
+    }
+    let cur: u64 = 0
+    while cur + 1 < n && t > stops[cur + 1].offset { cur += 1 }
+    let s0 = stops[cur]
+    let s1 = stops[cur + 1]
+    let span = s1.offset - s0.offset
+    let f = if span <= 1e-12 { 1.0f32 } else { ((t - s0.offset) / span).to_f32() }
+    let r0 = s0.color.r.to_f32() * inv255
+    let g0 = s0.color.g.to_f32() * inv255
+    let b0 = s0.color.b.to_f32() * inv255
+    let a0 = ((s0.color.a.to_f64() * paint_clamp01(s0.opacity) * op) + 0.5).to_u8().to_f32() * inv255
+    let r1 = s1.color.r.to_f32() * inv255
+    let g1 = s1.color.g.to_f32() * inv255
+    let b1 = s1.color.b.to_f32() * inv255
+    let a1 = ((s1.color.a.to_f64() * paint_clamp01(s1.opacity) * op) + 0.5).to_u8().to_f32() * inv255
+    let r = r0 + (r1 - r0) * f
+    let g = g0 + (g1 - g0) * f
+    let b = b0 + (b1 - b0) * f
+    let a = a0 + (a1 - a0) * f
+    (r * a, g * a, b * a, a)
+}
+
+@inline
+priv fn paint_eval_stops(stops: [GradStop64], spread: SpreadMethod, t_in: f64, opacity: f64) -> u32 {
+    let n = stops.len()
+    if n == 0 { return 0u32 }
+    let t = match spread {
+        .Pad => if !(t_in >= 0.0) { 0.0 } else if t_in > 1.0 { 1.0 } else { t_in }
+        .Repeat => t_in - std.f64.floor(t_in)
+        .Reflect => {
+            let p = t_in - 2.0 * std.f64.floor(t_in * 0.5)
+            if p > 1.0 { 2.0 - p } else { p }
+        }
+    }
+    if n == 1 || t <= stops[0].offset {
+        return pack_premul(stops[0].color, stops[0].opacity * opacity)
+    }
+    if t >= stops[n - 1].offset {
+        return pack_premul(stops[n - 1].color, stops[n - 1].opacity * opacity)
+    }
+    let cur: u64 = 0
+    while cur + 1 < n && t > stops[cur + 1].offset { cur += 1 }
+    paint_lerp_stops(stops[cur], stops[cur + 1], t, opacity)
+}
+
+@inline
+@overflow(wrap)
+pub fn paint_lut_idx(spread: SpreadMethod, t_in: f64) -> u64 {
+    let t = match spread {
+        .Pad => if !(t_in >= 0.0) { 0.0 } else if t_in > 1.0 { 1.0 } else { t_in }
+        .Repeat => t_in - std.f64.floor(t_in)
+        .Reflect => {
+            let p = t_in - 2.0 * std.f64.floor(t_in * 0.5)
+            if p > 1.0 { 2.0 - p } else { p }
+        }
+    }
+    let idx = (t * (GRAD_LUT_SIZE - 1).to_f64() + 0.5).to_i32().to_u64()
+    if idx >= GRAD_LUT_SIZE { GRAD_LUT_SIZE - 1 } else { idx }
+}
+
+priv fn paint_bake_lut(stops: [GradStop64], opacity: f64, mut lut: Vec<u32>) -> (bool, bool) {
+    if lut.len() < GRAD_LUT_SIZE { lut = Vec.filled<u32>(GRAD_LUT_SIZE, 0u32) }
+    let n = stops.len()
+    let and_c: u32 = 0xFFFF_FFFFu32
+    let or_c: u32 = 0u32
+    let max_f = (GRAD_LUT_SIZE - 1).to_f64()
+    let cur: u64 = 0
+    for i in 0..GRAD_LUT_SIZE {
+        let t = i.to_f64() / max_f
+        let c: u32 = if n == 1 || t <= stops[0].offset {
+            pack_premul(stops[0].color, stops[0].opacity * opacity)
+        } else if t >= stops[n - 1].offset {
+            pack_premul(stops[n - 1].color, stops[n - 1].opacity * opacity)
+        } else {
+            while cur + 1 < n && t > stops[cur + 1].offset { cur += 1 }
+            paint_lerp_stops(stops[cur], stops[cur + 1], t, opacity)
+        }
+        lut[i] = c
+        and_c &= c
+        or_c |= c
+    }
+    ((and_c >> 24u32) == 255u32, (or_c >> 24u32) == 0u32)
+}
+
+@inline
+priv fn paint_lerp_stops(s0: GradStop64, s1: GradStop64, t: f64, opacity: f64) -> u32 {
+    let span = s1.offset - s0.offset
+    let f = if span <= 1e-12 { 1.0 } else { (t - s0.offset) / span }
+    let r = s0.color.r.to_f64() + (s1.color.r.to_f64() - s0.color.r.to_f64()) * f
+    let g = s0.color.g.to_f64() + (s1.color.g.to_f64() - s0.color.g.to_f64()) * f
+    let b = s0.color.b.to_f64() + (s1.color.b.to_f64() - s0.color.b.to_f64()) * f
+    let a0 = s0.color.a.to_f64() * paint_clamp01(s0.opacity)
+    let a1 = s1.color.a.to_f64() * paint_clamp01(s1.opacity)
+    let a = (a0 + (a1 - a0) * f) * paint_clamp01(opacity)
+    let ai = (paint_clamp(a, 0.0, 255.0) + 0.5).to_u32()
+    if ai == 0u32 { return 0u32 }
+    let ri = (paint_clamp(r, 0.0, 255.0) + 0.5).to_u32()
+    let gi = (paint_clamp(g, 0.0, 255.0) + 0.5).to_u32()
+    let bi = (paint_clamp(b, 0.0, 255.0) + 0.5).to_u32()
+    if ai == 255u32 {
+        return ri | (gi << 8u32) | (bi << 16u32) | 0xFF00_0000u32
+    }
+    div255(ri * ai) | (div255(gi * ai) << 8u32) | (div255(bi * ai) << 16u32) | (ai << 24u32)
+}
+
+@inline
+priv fn paint_clamp01(v: f64) -> f64 {
+    if !(v >= 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@inline
+priv fn paint_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}

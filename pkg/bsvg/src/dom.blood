@@ -1,0 +1,467 @@
+/// Flat-slab retained SVG DOM with dual ID tables (first-id-wins vs last-id-wins),
+/// reusable backing buffers, and zero-allocation span views.
+namespace bsvg
+
+/// Sentinel `NodeId` raw index representing "no node".
+pub const NODE_NONE: u32 = 0xFFFF_FFFFu32
+
+/// Stable `Copy` handle into `SvgDocument.nodes`.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct NodeId {
+    pub raw: u32
+}
+
+/// Byte span `[start, end)` indexing `SvgDocument.buf`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ByteSpan {
+    pub start: u32
+    pub end: u32
+}
+
+/// Returns an empty `ByteSpan`.
+@inline
+pub fn span_empty() -> ByteSpan {
+    ByteSpan { start: 0u32, end: 0u32 }
+}
+
+/// Returns `true` when `s` is empty.
+@inline
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.end <= s.start
+}
+
+/// Returns the byte length of `s`.
+@inline
+pub fn ByteSpan.len(s: ByteSpan) -> u64 {
+    if s.end <= s.start { 0u64 } else { (s.end - s.start).to_u64() }
+}
+
+/// Known SVG element tag classification for fast branch dispatch.
+@derive(Copy, std.Eq, std.Show)
+pub enum SvgTag {
+    TextNode
+    Svg
+    G
+    Defs
+    Symbol
+    Use
+    Switch
+    A
+    Path
+    Rect
+    Circle
+    Ellipse
+    Line
+    Polyline
+    Polygon
+    Text
+    Tspan
+    Tref
+    Image
+    Style
+    ClipPath
+    Mask
+    Pattern
+    Marker
+    LinearGradient
+    RadialGradient
+    Stop
+    Filter
+    FeGaussianBlur
+    FeDropShadow
+    FeOffset
+    FeColorMatrix
+    FeBlend
+    FeComposite
+    FeFlood
+    FeMerge
+    FeMergeNode
+    FeImage
+    Title
+    Desc
+    Metadata
+    Script
+    ForeignObject
+    Other
+}
+
+/// One attribute stored flat in `SvgDocument.attrs`.
+@derive(Copy, std.Eq, std.Show)
+pub struct DomAttr {
+    pub local: ByteSpan
+    pub prefix: ByteSpan
+    pub value: ByteSpan
+    pub is_xlink: bool
+}
+
+/// One retained SVG DOM node (element or text node) stored in a flat `Vec<SvgNode>`.
+/// For `.TextNode`, `tag_name` stores the decoded text byte span (keeping `SvgNode` at 64 bytes).
+@derive(Copy, std.Eq, std.Show)
+pub struct SvgNode {
+    pub tag: SvgTag
+    pub tag_name: ByteSpan
+    pub parent: u32
+    pub first_child: u32
+    pub last_child: u32
+    pub next_sibling: u32
+    pub prev_sibling: u32
+    pub attr_start: u32
+    pub attr_len: u32
+    pub id_span: ByteSpan
+    pub class_span: ByteSpan
+    pub style_span: ByteSpan
+}
+
+/// Returns the text byte span for a `.TextNode` (or empty span for element nodes).
+@inline
+pub fn SvgNode.text_span(n: SvgNode) -> ByteSpan {
+    if n.tag is .TextNode { n.tag_name } else { span_empty() }
+}
+
+/// Retained flat-slab SVG document with dual HashDoS-safe ID maps.
+pub struct SvgDocument {
+    pub buf: Vec<u8>
+    pub nodes: Vec<SvgNode>
+    pub attrs: Vec<DomAttr>
+    pub root: u32
+    /// First element carrying `id` (used by `<use>` and `<tref>`).
+    pub first_ids: std.SecureMap<str, u32>
+    /// Last element carrying `id` (used by `clip-path`, `mask`, `filter`, `pattern`, `marker-*`, `feImage`, gradients).
+    pub last_ids: std.SecureMap<str, u32>
+    pub has_style_tags: bool
+    pub has_ids: bool
+    pub decode_scratch: std.bytes.Bytes
+    pub style_nodes: Vec<u32>
+}
+
+/// Pure `caps: []` deterministic SipHash-1-3 key for untrusted SVG ID and CSS maps.
+pub fn bsvg_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x53u8, 0x76u8, 0x67u8, 0x30u8, 0x31u8, 0x5Au8, 0xA5u8,
+        0x91u8, 0xE3u8, 0x2Cu8, 0x7Fu8, 0xD8u8, 0x14u8, 0x6Bu8, 0xC2u8,
+    ])
+}
+
+/// Creates a new reusable `SvgDocument` with pre-seeded `SecureMap` tables.
+pub fn SvgDocument.new() -> SvgDocument {
+    let key = bsvg_sip_key()
+    SvgDocument {
+        buf: Vec.with_capacity_u8(0),
+        nodes: Vec.with_capacity<SvgNode>(0),
+        attrs: Vec.with_capacity<DomAttr>(0),
+        root: NODE_NONE,
+        first_ids: std.SecureMap.with_key<str, u32>(key),
+        last_ids: std.SecureMap.with_key<str, u32>(key),
+        has_style_tags: false,
+        has_ids: false,
+        decode_scratch: std.bytes.Bytes.new(),
+        style_nodes: Vec.with_capacity<u32>(0),
+    }
+}
+
+/// Resets `doc` in place while retaining backing vector capacity for zero-alloc reuse.
+pub fn SvgDocument.reset(mut doc: SvgDocument) {
+    doc.buf.clear()
+    doc.nodes.clear()
+    doc.attrs.clear()
+    doc.root = NODE_NONE
+    if doc.has_ids {
+        let key = bsvg_sip_key()
+        doc.first_ids = std.SecureMap.with_key<str, u32>(key)
+        doc.last_ids = std.SecureMap.with_key<str, u32>(key)
+        doc.has_ids = false
+    }
+    doc.has_style_tags = false
+    doc.decode_scratch.clear()
+    doc.style_nodes.clear()
+}
+
+/// Borrows the byte slice for `span` inside `doc.buf`.
+@inline
+pub fn SvgDocument.span_bytes(doc: SvgDocument, span: ByteSpan) -> [u8] {
+    let s = span.start.to_u64()
+    let e = span.end.to_u64()
+    let n = doc.buf.len()
+    if s <= e && e <= n {
+        doc.buf.view_of()[s..e]
+    } else {
+        doc.buf.view_of()[0..0]
+    }
+}
+
+/// Looks up the first element with `id` (for `<use>` / `<tref>`).
+pub fn SvgDocument.lookup_first_id(doc: SvgDocument, id: str) -> Option<u32> {
+    if !doc.has_ids { return .None }
+    (try doc.first_ids.get(id)).ok()
+}
+
+/// Looks up the last element with `id` (for resources, gradients, and `<feImage>`).
+pub fn SvgDocument.lookup_last_id(doc: SvgDocument, id: str) -> Option<u32> {
+    if !doc.has_ids { return .None }
+    (try doc.last_ids.get(id)).ok()
+}
+
+/// Finds an attribute on `node_id` by exact local name.
+pub fn SvgDocument.attr(doc: SvgDocument, node_id: u32, name: str) -> Option<ByteSpan> {
+    if node_id >= doc.nodes.len().to_u32() { return .None }
+    let node = doc.nodes[node_id.to_u64()]
+    let start = node.attr_start.to_u64()
+    let end = start + node.attr_len.to_u64()
+    let buf = doc.buf.view_of()
+    let nb: [u8] = name
+    let i = start
+    while i < end {
+        let a = doc.attrs[i]
+        let ls = a.local.start.to_u64()
+        let le = a.local.end.to_u64()
+        if le - ls == nb.len() && std.bytes.eq(buf[ls..le], nb) {
+            return .Some(a.value)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Finds an attribute on `node_id` by ASCII case-insensitive local name.
+pub fn SvgDocument.attr_ci(doc: SvgDocument, node_id: u32, lower_name: str) -> Option<ByteSpan> {
+    if node_id >= doc.nodes.len().to_u32() { return .None }
+    let node = doc.nodes[node_id.to_u64()]
+    let start = node.attr_start.to_u64()
+    let end = start + node.attr_len.to_u64()
+    let buf = doc.buf.view_of()
+    let nlen = lower_name.len()
+    let i = start
+    while i < end {
+        let a = doc.attrs[i]
+        let ls = a.local.start.to_u64()
+        let le = a.local.end.to_u64()
+        if le - ls == nlen && std.bytes.eq_ignore_ascii_case(buf, ls, le, lower_name) {
+            return .Some(a.value)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Resolves `xlink:href` (preferred over plain `href`) on `node_id`, matching SVG/`usvg` precedence.
+pub fn SvgDocument.href_attr(doc: SvgDocument, node_id: u32) -> Option<ByteSpan> {
+    if node_id >= doc.nodes.len().to_u32() { return .None }
+    let node = doc.nodes[node_id.to_u64()]
+    let start = node.attr_start.to_u64()
+    let end = start + node.attr_len.to_u64()
+    let buf = doc.buf.view_of()
+    let plain: Option<ByteSpan> = .None
+    let i = start
+    while i < end {
+        let a = doc.attrs[i]
+        let ls = a.local.start.to_u64()
+        let le = a.local.end.to_u64()
+        if le - ls == 4u64 && std.bytes.eq(buf[ls..le], b"href") {
+            if a.is_xlink {
+                return .Some(a.value)
+            }
+            if plain is .None {
+                plain = .Some(a.value)
+            }
+        }
+        i += 1
+    }
+    plain
+}
+
+/// Classifies an XML local tag name into `SvgTag`.
+pub fn classify_svg_tag(name: [u8]) -> SvgTag {
+    let n = name.len()
+    if n == 0 { return .Other }
+    let b0 = name[0]
+    match n {
+        1u64 => {
+            if b0 == 'g' { .G } else if b0 == 'a' { .A } else { .Other }
+        }
+        3u64 => {
+            if std.bytes.eq(name, b"svg") { .Svg }
+            else if std.bytes.eq(name, b"use") { .Use }
+            else { .Other }
+        }
+        4u64 => {
+            if std.bytes.eq(name, b"path") { .Path }
+            else if std.bytes.eq(name, b"rect") { .Rect }
+            else if std.bytes.eq(name, b"line") { .Line }
+            else if std.bytes.eq(name, b"text") { .Text }
+            else if std.bytes.eq(name, b"defs") { .Defs }
+            else if std.bytes.eq(name, b"mask") { .Mask }
+            else if std.bytes.eq(name, b"stop") { .Stop }
+            else if std.bytes.eq(name, b"tref") { .Tref }
+            else if std.bytes.eq(name, b"desc") { .Desc }
+            else { .Other }
+        }
+        5u64 => {
+            if std.bytes.eq(name, b"style") { .Style }
+            else if std.bytes.eq(name, b"image") { .Image }
+            else if std.bytes.eq(name, b"tspan") { .Tspan }
+            else if std.bytes.eq(name, b"title") { .Title }
+            else { .Other }
+        }
+        6u64 => {
+            if std.bytes.eq(name, b"circle") { .Circle }
+            else if std.bytes.eq(name, b"filter") { .Filter }
+            else if std.bytes.eq(name, b"symbol") { .Symbol }
+            else if std.bytes.eq(name, b"marker") { .Marker }
+            else if std.bytes.eq(name, b"switch") { .Switch }
+            else if std.bytes.eq(name, b"script") { .Script }
+            else { .Other }
+        }
+        7u64 => {
+            if std.bytes.eq(name, b"ellipse") { .Ellipse }
+            else if std.bytes.eq(name, b"polygon") { .Polygon }
+            else if std.bytes.eq(name, b"pattern") { .Pattern }
+            else if std.bytes.eq(name, b"feFlood") { .FeFlood }
+            else if std.bytes.eq(name, b"feBlend") { .FeBlend }
+            else if std.bytes.eq(name, b"feMerge") { .FeMerge }
+            else if std.bytes.eq(name, b"feImage") { .FeImage }
+            else { .Other }
+        }
+        8u64 => {
+            if std.bytes.eq(name, b"polyline") { .Polyline }
+            else if std.bytes.eq(name, b"clipPath") { .ClipPath }
+            else if std.bytes.eq(name, b"feOffset") { .FeOffset }
+            else if std.bytes.eq(name, b"metadata") { .Metadata }
+            else { .Other }
+        }
+        11u64 => {
+            if std.bytes.eq(name, b"feComposite") { .FeComposite }
+            else if std.bytes.eq(name, b"feMergeNode") { .FeMergeNode }
+            else { .Other }
+        }
+        12u64 => {
+            if std.bytes.eq(name, b"feDropShadow") { .FeDropShadow }
+            else { .Other }
+        }
+        13u64 => {
+            if std.bytes.eq(name, b"feColorMatrix") { .FeColorMatrix }
+            else if std.bytes.eq(name, b"foreignObject") { .ForeignObject }
+            else { .Other }
+        }
+        14u64 => {
+            if std.bytes.eq(name, b"linearGradient") { .LinearGradient }
+            else if std.bytes.eq(name, b"radialGradient") { .RadialGradient }
+            else if std.bytes.eq(name, b"feGaussianBlur") { .FeGaussianBlur }
+            else { .Other }
+        }
+        _ => .Other
+    }
+}
+
+/// Appends a new child node under `parent_id` and returns its `u32` index.
+pub fn dom_push_node(mut doc: SvgDocument, parent_id: u32, move node: SvgNode) -> u32 {
+    let idx = doc.nodes.len().to_u32()
+    node.parent = parent_id
+    doc.nodes.push(move node)
+    if parent_id != NODE_NONE {
+        let p = parent_id.to_u64()
+        let prev = doc.nodes[p].last_child
+        if prev == NODE_NONE {
+            doc.nodes[p].first_child = idx
+            doc.nodes[p].last_child = idx
+        } else {
+            doc.nodes[prev.to_u64()].next_sibling = idx
+            doc.nodes[idx.to_u64()].prev_sibling = prev
+            doc.nodes[p].last_child = idx
+        }
+    }
+    idx
+}
+
+/// Checks if a byte span contains an ASCII XML whitespace character.
+@inline
+pub fn dom_is_ws(b: u8) -> bool {
+    b <= 32u8 && (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8)
+}
+
+/// Trims leading and trailing ASCII whitespace from `span` within `data`.
+pub fn dom_trim_span(data: [u8], span: ByteSpan) -> ByteSpan {
+    let a = span.start.to_u64()
+    let b = span.end.to_u64()
+    let n = data.len()
+    if b > n { b = n }
+    while a < b && dom_is_ws(data[a]) { a += 1 }
+    while b > a && dom_is_ws(data[b - 1]) { b -= 1 }
+    ByteSpan { start: a.to_u32(), end: b.to_u32() }
+}
+
+/// Extracts an internal `#id` fragment from an IRI attribute value (e.g. `" #foo "`).
+pub fn dom_parse_iri(data: [u8], raw: ByteSpan) -> Option<ByteSpan> {
+    let s = dom_trim_span(data, raw)
+    if s.is_empty() { return .None }
+    let a = s.start.to_u64()
+    let b = s.end.to_u64()
+    if data[a] != '#' { return .None }
+    let id_start = a + 1
+    let id_end = id_start
+    while id_end < b && data[id_end] != ' ' { id_end += 1 }
+    if id_end == id_start { return .None }
+    let k = id_end
+    while k < b {
+        if !dom_is_ws(data[k]) { return .None }
+        k += 1
+    }
+    .Some(ByteSpan { start: id_start.to_u32(), end: id_end.to_u32() })
+}
+
+/// Extracts the `#id` from `url(#id)`, `url('#id')`, or `url("#id")`.
+pub fn dom_parse_func_iri(data: [u8], raw: ByteSpan) -> Option<ByteSpan> {
+    let s = raw.start.to_u64()
+    let e = raw.end.to_u64()
+    if e > data.len() { e = data.len() }
+    let i = s
+    while i + 4 <= e {
+        if std.bytes.eq_ignore_ascii_case(data, i, i + 4, "url(") {
+            let p = i + 4
+            while p < e && dom_is_ws(data[p]) { p += 1 }
+            let quote: u8 = 0u8
+            if p < e && (data[p] == '"' || data[p] == '\'') {
+                quote = data[p]
+                p += 1
+            }
+            while p < e && dom_is_ws(data[p]) { p += 1 }
+            if p >= e || data[p] != '#' { return .None }
+            let id_start = p + 1
+            let id_end = id_start
+            while id_end < e && data[id_end] != ')' && data[id_end] != quote && !dom_is_ws(data[id_end]) {
+                id_end += 1
+            }
+            if id_end == id_start || id_end >= e { return .None }
+            return .Some(ByteSpan { start: id_start.to_u32(), end: id_end.to_u32() })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Collects every `url(#id)` inside `raw` into `out` (appending).
+pub fn dom_collect_func_iris(data: [u8], raw: ByteSpan, mut out: Vec<ByteSpan>) {
+    let i = raw.start.to_u64()
+    let e = raw.end.to_u64()
+    if e > data.len() { e = data.len() }
+    while i + 4 <= e {
+        if std.bytes.eq_ignore_ascii_case(data, i, i + 4, "url(") {
+            let p = i + 4
+            let close = std.bytes.find_byte(data, p, e, ')')
+            if close >= e { break }
+            if dom_parse_func_iri(data, ByteSpan { start: i.to_u32(), end: (close + 1).to_u32() }) is .Some(id_sp) {
+                out.push(id_sp)
+            }
+            i = close + 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Converts a valid UTF-8 `ByteSpan` in `data` to an owned `str` (SSO inline for <= 23 bytes).
+pub fn dom_span_to_str(data: [u8], span: ByteSpan) -> str {
+    let s = span.start.to_u64()
+    let e = span.end.to_u64()
+    if s >= e || e > data.len() { return "" }
+    std.text.from_utf8_slice(data[s..e]) catch { std.Malformed { .. } => std.text.from_utf8_lossy(data[s..e]) }
+}
