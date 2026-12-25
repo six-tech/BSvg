@@ -11,6 +11,10 @@ priv fn rp_find_fixture(rel: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn rp_find_font(name: str) -> str needs { std.sys.Fs } {
+    let p0 = "pkg/bsvg/tests/fixtures/fonts/$name"
+    if (std.sys.Fs.exists(p0) ?? false) { return p0 }
+    let p0b = "BSvg/pkg/bsvg/tests/fixtures/fonts/$name"
+    if (std.sys.Fs.exists(p0b) ?? false) { return p0b }
     let p1 = "BFont/pkg/bfont/tests/fixtures/$name"
     if (std.sys.Fs.exists(p1) ?? false) { return p1 }
     let p2 = "../BFont/pkg/bfont/tests/fixtures/$name"

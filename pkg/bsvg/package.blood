@@ -5,8 +5,7 @@ Package {
     caps: []
     test_caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [
-        // Pre-publish co-dev workspace member; switch to `.Git { url: "https://github.com/six-tech/BFont.git", tag: "v0.1.0", path: "pkg/bfont" }` after BFont v0.1.0 is published.
-        Dep { name: "bfont" }
+        Dep { name: "bfont", source: .Git { url: "https://github.com/six-tech/BFont.git", tag: "v0.1.0", path: "pkg/bfont" } }
         Dep { name: "xml", source: .Blood }
         Dep { name: "color", source: .Blood }
         Dep { name: "image", source: .Blood }

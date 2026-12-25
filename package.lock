@@ -1,0 +1,75 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bfont"
+      url: "https://github.com/six-tech/BFont.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "421d75f6035f2cc43a1ca95711b2852a0f98bc68"
+      hash: "blake3:e03b2fd46cfe3000fcc16e3ee17dabcbaaa93d05e5de1a839297f88841ad2b46"
+      path: "pkg/bfont"
+      deps: ["bfont_shape", "math.tex", "woff"]
+    }
+    LockedDep {
+      name: "bfont_shape"
+      url: "https://github.com/six-tech/BFont.git"
+      version: "0.1.0"
+      commit: "421d75f6035f2cc43a1ca95711b2852a0f98bc68"
+      hash: "blake3:5ffb696a0f9ddd6f6c4e5eb7e7522a0912e9449cda8667eeaa524660b4214b8e"
+      path: "pkg/bfont_shape"
+    }
+    LockedDep {
+      name: "brotli"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6"
+      path: "pkg/brotli"
+    }
+    LockedDep {
+      name: "color"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:9bdfa05218354a7678a0c1d179a5a21208ca0b5abbf75ca21366c11fa6c0e1cf"
+      path: "pkg/color"
+    }
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "math.tex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:5318c07486e5fbaa8ae13ec17e06b5c7df48dc6e62275f7bd92f536d6b354cb9"
+      path: "pkg/math/tex"
+    }
+    LockedDep {
+      name: "woff"
+      url: "https://github.com/adonm/blood-woff.git"
+      version: "0.1.0"
+      commit: "a5b95cecb4bca4eb07c23c631095463c92a81317"
+      hash: "blake3:561dcee9da16b071140ca4b51ced9ac886c007e1361feb4b0bb5fea548660149"
+      deps: ["brotli"]
+    }
+    LockedDep {
+      name: "xml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
+      path: "pkg/xml"
+    }
+  ]
+}
