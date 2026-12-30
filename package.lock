@@ -4,9 +4,8 @@ Lock {
       name: "bfont"
       url: "https://github.com/six-tech/BFont.git"
       version: "0.1.1"
-      ref: "refs/tags/v0.1.1"
-      commit: "0f42b3bda36c515ab821a1643f6dba9138e8e672"
-      hash: "blake3:3b891f8275db1842f71f7dd20fe0ecb221ab126528bf8599cb3eb5eb24024252"
+      commit: "c581fc76c1b68df208c7189dda303b8996e1f96f"
+      hash: "blake3:f0f525f970d4c73929d4c749741d42afdbba800c2636405394d53eff2ae5966a"
       path: "pkg/bfont"
       deps: ["bfont_shape", "math.tex", "woff"]
     }
@@ -14,7 +13,7 @@ Lock {
       name: "bfont_shape"
       url: "https://github.com/six-tech/BFont.git"
       version: "0.1.0"
-      commit: "0f42b3bda36c515ab821a1643f6dba9138e8e672"
+      commit: "c581fc76c1b68df208c7189dda303b8996e1f96f"
       hash: "blake3:5ffb696a0f9ddd6f6c4e5eb7e7522a0912e9449cda8667eeaa524660b4214b8e"
       path: "pkg/bfont_shape"
     }
@@ -22,37 +21,38 @@ Lock {
       name: "brotli"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:c9bfaf604970bd77943cb8ca4060b33ce94ffdf8f4a462d05bc73d8329276c07"
       path: "pkg/brotli"
     }
     LockedDep {
       name: "color"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:9bdfa05218354a7678a0c1d179a5a21208ca0b5abbf75ca21366c11fa6c0e1cf"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:d1ed38cae69bceefd571c1647327a6146c5f1c13ccf3ae5ead16b9911e5b60ff"
       path: "pkg/color"
     }
     LockedDep {
       name: "image"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:8aaa27cadfc5679d94e1f2318e46d7585da73fc8a3e0a0219c65487ca7d1b53b"
       path: "pkg/image"
     }
     LockedDep {
       name: "math.tex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:5318c07486e5fbaa8ae13ec17e06b5c7df48dc6e62275f7bd92f536d6b354cb9"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:695c5246cee9367174b581b59f737328cd620953ec67d67ddab533b1db873115"
       path: "pkg/math/tex"
+      deps: ["color"]
     }
     LockedDep {
       name: "woff"
@@ -67,9 +67,9 @@ Lock {
       name: "xml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:3b506fbfcd628df1b25dc3dc103d4e9fce9713cfde75a7734928b69f1f9c1637"
       path: "pkg/xml"
     }
   ]
