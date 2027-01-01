@@ -5,8 +5,8 @@ Package {
     caps: []
     test_caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [
-        Dep { name: "bfont", source: .Git { url: "https://github.com/six-tech/BFont.git", rev: "c581fc76c1b68df208c7189dda303b8996e1f96f", path: "pkg/bfont" } }
-        Dep { name: "bfont_shape", source: .Git { url: "https://github.com/six-tech/BFont.git", rev: "c581fc76c1b68df208c7189dda303b8996e1f96f", path: "pkg/bfont_shape" } }
+        Dep { name: "bfont", source: .Git { url: "https://github.com/six-tech/BFont.git", rev: "d1d76169595febb4bc17dcb21db9d79d8794da03", path: "pkg/bfont" } }
+        Dep { name: "bfont_shape", source: .Git { url: "https://github.com/six-tech/BFont.git", rev: "d1d76169595febb4bc17dcb21db9d79d8794da03", path: "pkg/bfont_shape" } }
         Dep { name: "xml", source: .Blood }
         Dep { name: "color", source: .Blood }
         Dep { name: "image", source: .Blood }
